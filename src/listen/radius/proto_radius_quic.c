@@ -299,6 +299,10 @@ struct proto_radius_quic_thread_s {
 
 	proto_radius_quic_request_t	*current;		//!< Returned by the last mod_read(), and not yet
 								///< linked by mod_track_create().
+
+	bool				pending_send;		//!< We reset, ended or wrote to a stream, or closed
+								///< a connection, since OpenSSL last ran.
+	bool				timer_now;		//!< The timer is set to run at once.
 };
 
 /** Owns the SSL_CTX and the listener, so that their destructor runs before the thread is freed
@@ -405,6 +409,7 @@ static int _quic_stream_free(proto_radius_quic_stream_t *stream)
 
 	SSL_free(stream->ssl);
 	stream->ssl = NULL;
+	conn->thread->pending_send = true;	/* a FIN, or a reset */
 
 	return 0;
 }
@@ -503,6 +508,7 @@ static int quic_stream_flush(proto_radius_quic_stream_t *stream)
 	}
 
 	fr_assert(sent <= stream->out_len);
+	if (sent > 0) stream->conn->thread->pending_send = true;
 
 	fr_assert(stream->conn->out_len >= sent);
 	stream->conn->out_len -= sent;
@@ -567,6 +573,7 @@ static void quic_conn_close(proto_radius_quic_conn_t *conn, fr_radius_quic_error
 
 	conn->state = QUIC_CONN_CLOSING;
 	conn->closing = fr_time();
+	conn->thread->pending_send = true;
 
 	/*
 	 *	This never frees the connection, so that callers can still look at it.  quic_process() frees
@@ -741,6 +748,13 @@ static void quic_conns_accept(proto_radius_quic_thread_t *thread)
 	proto_radius_quic_t const	*inst = thread->inst;
 	SSL				*ssl;
 	proto_radius_quic_conn_t	*conn;
+
+	/*
+	 *	SSL_accept_connection() runs all of OpenSSL, as the listener can't use the explicit event
+	 *	handling mode.  Asking for the length of the queue doesn't.  So we only accept when there's
+	 *	something to accept.  quic_process() has just run OpenSSL, which queued any new connections.
+	 */
+	if (SSL_get_accept_connection_queue_len(thread->state->listener) == 0) return;
 
 	while ((ssl = SSL_accept_connection(thread->state->listener, SSL_ACCEPT_CONNECTION_NO_BLOCK)) != NULL) {
 		/*
@@ -1089,6 +1103,7 @@ static void quic_process(proto_radius_quic_thread_t *thread)
 
 	(void) SSL_handle_events(thread->state->listener);
 	fr_tls_log_clear();
+	thread->pending_send = false;
 
 	quic_conns_accept(thread);
 
@@ -1175,9 +1190,13 @@ static void quic_process(proto_radius_quic_thread_t *thread)
 	}
 
 	/*
-	 *	Send any resets, FINs and closes from above now, instead of at the next timer.
+	 *	Send any resets, FINs, data and closes from above now, instead of at the next timer.  When
+	 *	there are none, there's no need to run OpenSSL again.
 	 */
-	(void) SSL_handle_events(thread->state->listener);
+	if (thread->pending_send) {
+		(void) SSL_handle_events(thread->state->listener);
+		thread->pending_send = false;
+	}
 	fr_tls_log_clear();
 }
 
@@ -1187,6 +1206,8 @@ static void quic_process(proto_radius_quic_thread_t *thread)
 static void _quic_timer_fire(UNUSED fr_timer_list_t *tl, UNUSED fr_time_t now, void *uctx)
 {
 	proto_radius_quic_thread_t *thread = talloc_get_type_abort(uctx, proto_radius_quic_thread_t);
+
+	thread->timer_now = false;
 
 	quic_process(thread);
 
@@ -1205,6 +1226,11 @@ static void quic_timer_reset(proto_radius_quic_thread_t *thread)
 	fr_time_delta_t		delta = QUIC_MAX_TIMER_DELTA;
 
 	if (!thread->el || !thread->state) return;
+
+	/*
+	 *	The timer will run at once, to send what we have written.  Don't put it off.
+	 */
+	if (thread->timer_now) return;
 
 	if (SSL_get_event_timeout(thread->state->listener, &tv, &is_infinite) != 1) {
 		fr_tls_log_clear();
@@ -1228,9 +1254,16 @@ static void quic_timer_now(proto_radius_quic_thread_t *thread)
 {
 	if (!thread->el || !thread->state) return;
 
+	/*
+	 *	Many responses are written in one pass of the event loop.  Setting the timer once is enough.
+	 */
+	if (thread->timer_now) return;
+
 	if (fr_timer_in(thread, thread->el->tl, &thread->ev, fr_time_delta_wrap(0), false, _quic_timer_fire, thread) < 0) {
 		ERROR("proto_radius_quic - Failed adding timer");
+		return;
 	}
+	thread->timer_now = true;
 }
 
 /** Free a stream which mod_read() returned, but which the master did not take
@@ -1538,6 +1571,7 @@ static int _quic_state_free(proto_radius_quic_state_t *state)
 	proto_radius_quic_conn_t	*conn;
 
 	FR_TIMER_DELETE(&thread->ev);
+	thread->timer_now = false;
 
 	while ((conn = fr_dlist_head(&thread->conns)) != NULL) talloc_free(conn);
 
