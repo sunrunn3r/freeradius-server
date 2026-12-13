@@ -46,6 +46,12 @@ RCSIDH(radius_quic_h, "$Id$")
  */
 #define FR_RADIUS_QUIC_MAX_PACKET_SIZE	(65535)
 
+/** The most requests which a client has in progress on a multi-request stream
+ *
+ *  The same as the 256 requests per connection of RADIUS/TLS.
+ */
+#define FR_RADIUS_QUIC_MAX_OUTSTANDING	(256)
+
 /** QUIC application error codes for RADIUS/QUIC
  *
  * These are sent in RESET_STREAM, STOP_SENDING and CONNECTION_CLOSE frames.

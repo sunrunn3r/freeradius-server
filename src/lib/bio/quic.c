@@ -17,10 +17,11 @@
 /**
  * $Id$
  * @file lib/bio/quic.c
- * @brief Binary IO abstraction for a QUIC client, with one message per stream.
+ * @brief Binary IO abstraction for a QUIC client, with one message per stream, or many.
  *
  *  The QUIC bio is a client for protocols which send one request on a new bidirectional stream, and
- *  receive one response on the same stream, e.g. RADIUS over QUIC.
+ *  receive one response on the same stream, e.g. RADIUS over QUIC.  It can also send many requests on one
+ *  long-lived stream (a "multi-request stream"), when the server allows only a few streams.
  *
  *  - A write opens a new stream, writes the message, and ends the stream with FIN.  The write either sends
  *    the whole message, or nothing.
@@ -29,6 +30,13 @@
  *  - A response must echo `match_len` bytes of its request, starting at `match_offset`.  This ties the
  *    response to the request which was sent on the same stream, so the application can match responses to
  *    requests using those bytes.  Other responses are discarded.
+ *  - On the multi-request stream, a write sends the message, and leaves the stream open.  The responses
+ *    arrive on the same stream in any order, each with its length at `length_offset`.  A response is
+ *    matched to a request by the `match` bytes.  A response which matches no request is discarded.  When
+ *    the bio may use the multi-request stream, it limits the requests in progress on all streams to
+ *    `max_outstanding`.  If the server resets the
+ *    stream, every request on it fails through the `stream_reset` callback, and the next write opens a new
+ *    stream.
  *
  *  The next bio MUST be a connected UDP fd bio.  OpenSSL does its own network IO, on a dup() of the fd of
  *  the next bio, so the bio never reads or writes the next bio.  OpenSSL closes its fd when the connection
@@ -41,8 +49,9 @@
  *  - `connected` when the handshake has finished, and the server certificate and the ALPN are good.
  *  - `failed` when the handshake fails, or the connection is closed.  Then reads and writes return errors.
  *  - `read_resume` when responses are waiting to be read.
- *  - `write_blocked` when a write cannot open a stream, as the server has not given us enough streams.
- *  - `write_resume` when a stream can be opened again.
+ *  - `write_blocked` when a write cannot open a stream, as the server has not given us enough streams, or
+ *    when the multi-request stream has `max_outstanding` requests in progress.
+ *  - `write_resume` when a request can be sent again.
  *
  *  The callbacks are never called from inside of a read or a write, other than `write_blocked`.  A callback
  *  may free the bio.
@@ -76,6 +85,12 @@ RCSID("$Id$")
  */
 #define QUIC_MAX_SLEEP		fr_time_delta_from_sec(1)
 
+/*
+ *	The most data which we buffer for the multi-request stream, when OpenSSL will not take more.  OpenSSL
+ *	only refuses data when the server does not read the stream.
+ */
+#define QUIC_MAX_PENDING	(1 << 20)
+
 typedef enum {
 	FR_BIO_QUIC_INIT = 0,		//!< Allocated, but fr_bio_quic_connect() has not been called.
 	FR_BIO_QUIC_HANDSHAKE,		//!< The handshake is running.
@@ -106,6 +121,11 @@ struct fr_bio_quic_s {
 	fr_dlist_head_t		reset;			//!< Requests whose streams the server reset, waiting for the
 							///< `stream_reset` callback.
 
+	fr_bio_quic_stream_t	*mux;			//!< The multi-request stream, once we have opened it.
+	fr_dlist_head_t		waiting;		//!< Requests sent on `mux`, waiting for their responses.
+	uint8_t			*out;			//!< Data for `mux`, which OpenSSL has not yet taken.
+	size_t			out_len;
+
 	bool			write_blocked;		//!< We told the application that writes are blocked.
 	bool			failed_called;		//!< We have called the `failed` callback.
 
@@ -117,8 +137,9 @@ struct fr_bio_quic_s {
 };
 
 struct fr_bio_quic_stream_s {
-	fr_dlist_t		entry;			//!< In `streams`, `done`, or `reset`.
-	SSL			*ssl;			//!< NULL once the response is complete.
+	fr_dlist_t		entry;			//!< In `streams`, `done`, `reset`, or `waiting`.
+	SSL			*ssl;			//!< NULL once the response is complete, and for requests
+							///< sent on `mux`.
 	uint64_t		id;			//!< QUIC stream ID, for logging.
 
 	uint8_t			*match;			//!< The bytes of the request which the response must echo.
@@ -126,6 +147,11 @@ struct fr_bio_quic_stream_s {
 
 	uint8_t			*data;			//!< The response.
 	size_t			used;			//!< How much of the response has been received.
+
+	size_t			want;			//!< `mux` only: the length of the response which is
+							///< being read, or 0 until we have read its length.
+	bool			skip;			//!< `mux` only: the response is too large, and we are
+							///< reading it only to throw it away.
 };
 
 static ssize_t fr_bio_quic_read(fr_bio_t *bio, void *packet_ctx, void *buffer, size_t size);
@@ -175,6 +201,43 @@ static void fr_bio_quic_stream_reset(fr_bio_quic_t *my, fr_bio_quic_stream_t *s,
 	}
 
 	talloc_free(s);
+}
+
+/** Free the multi-request stream, and fail every request on it
+ *
+ *  The requests go to the `reset` list, so that the application hears about them from the timer.
+ *
+ * @param[in] my		the bio.
+ * @param[in] error_code	which we reset the stream with, and which the requests fail with.
+ */
+static void fr_bio_quic_mux_fail(fr_bio_quic_t *my, uint64_t error_code)
+{
+	fr_bio_quic_stream_t *s;
+
+	if (my->mux) {
+		SSL_STREAM_RESET_ARGS args = { .quic_error_code = error_code };
+
+		fr_tls_log_clear();
+		(void) SSL_stream_reset(my->mux->ssl, &args, sizeof(args));
+		fr_tls_log_clear();
+
+		TALLOC_FREE(my->mux);
+	}
+
+	TALLOC_FREE(my->out);
+	my->out_len = 0;
+
+	while ((s = fr_dlist_pop_head(&my->waiting)) != NULL) {
+		if (!my->cfg.stream_reset) {
+			talloc_free(s);
+			continue;
+		}
+
+		s->error_code = error_code;
+		fr_dlist_insert_tail(&my->reset, s);
+	}
+
+	fr_bio_quic_timer_reset(my, true);
 }
 
 /** Mark the connection as closed, and save the reason
@@ -353,6 +416,259 @@ static void fr_bio_quic_stream_read(fr_bio_quic_t *my, fr_bio_quic_stream_t *s)
 	}
 }
 
+/** Decode the length of a message on the multi-request stream
+ *
+ */
+static size_t fr_bio_quic_mux_length(fr_bio_quic_t *my, uint8_t const *data)
+{
+	size_t	i, len = 0;
+
+	for (i = 0; i < my->cfg.length_len; i++) len = (len << 8) | data[my->cfg.length_offset + i];
+
+	return len;
+}
+
+/** Give a complete response from the multi-request stream to the request which it matches
+ *
+ */
+static void fr_bio_quic_mux_complete(fr_bio_quic_t *my, uint8_t const *data, size_t len)
+{
+	fr_assert(len >= (my->cfg.match_offset + my->cfg.match_len));
+
+	fr_dlist_foreach(&my->waiting, fr_bio_quic_stream_t, s) {
+		if (memcmp(data + my->cfg.match_offset, s->match, my->cfg.match_len) != 0) continue;
+
+		fr_dlist_remove(&my->waiting, s);
+
+		MEM(s->data = talloc_memdup(s, data, len));
+		s->used = len;
+
+		fr_dlist_insert_tail(&my->done, s);
+		return;
+	}
+
+	DEBUG2("QUIC stream %" PRIu64 " - Discarding response which matches no request", my->mux->id);
+}
+
+/** Read whatever data has arrived on the multi-request stream
+ *
+ *  Each response is read into `mux->data`, which has room for `max_message_size` bytes.  A response
+ *  which is larger is read and thrown away, a little at a time.  A length which is less than
+ *  `min_message_size` means that we have lost the framing, which is a protocol error.
+ */
+static void fr_bio_quic_mux_read(fr_bio_quic_t *my)
+{
+	fr_bio_quic_stream_t	*s = my->mux;
+	size_t			header = my->cfg.length_offset + my->cfg.length_len;
+	uint8_t			skip[256];
+
+	while (my->mux && (my->state == FR_BIO_QUIC_OPEN)) {
+		size_t	got = 0, want;
+		uint8_t	*dst;
+		int	ret;
+
+		fr_tls_log_clear();
+
+		if (s->want == 0) {
+			fr_assert(s->used < header);
+			dst = s->data + s->used;
+			want = header - s->used;
+
+		} else if (!s->skip) {
+			fr_assert(s->used < s->want);
+			dst = s->data + s->used;
+			want = s->want - s->used;
+
+		} else {
+			dst = skip;
+			want = s->want - s->used;
+			if (want > sizeof(skip)) want = sizeof(skip);
+		}
+
+		ret = SSL_read_ex(s->ssl, dst, want, &got);
+		if (ret) {
+			fr_assert(got <= want);
+			s->used += got;
+
+			if (s->want == 0) {
+				if (s->used < header) continue;
+
+				s->want = fr_bio_quic_mux_length(my, s->data);
+				if (s->want < my->cfg.min_message_size) {
+					fr_bio_quic_close(my, my->cfg.error_protocol, "invalid message length");
+					return;
+				}
+
+				if (s->want > my->cfg.max_message_size) {
+					DEBUG2("QUIC stream %" PRIu64 " - Discarding response which is larger than "
+					       "%zu bytes", s->id, my->cfg.max_message_size);
+					s->skip = true;
+				}
+			}
+
+			if (s->used < s->want) continue;
+
+			if (!s->skip) fr_bio_quic_mux_complete(my, s->data, s->want);
+
+			s->used = 0;
+			s->want = 0;
+			s->skip = false;
+			continue;
+		}
+
+		switch (SSL_get_error(s->ssl, ret)) {
+		case SSL_ERROR_WANT_READ:
+		case SSL_ERROR_WANT_WRITE:
+			return;
+
+		/*
+		 *	The server must not end the stream before we do, and we never do.
+		 */
+		case SSL_ERROR_ZERO_RETURN:
+			fr_bio_quic_close(my, my->cfg.error_protocol, "server ended the multi-request stream");
+			return;
+
+		default:
+			break;
+		}
+
+		switch (SSL_get_stream_read_state(s->ssl)) {
+		case SSL_STREAM_STATE_RESET_REMOTE:
+		{
+			uint64_t code = 0;
+
+			(void) SSL_get_stream_read_error_code(s->ssl, &code);
+			DEBUG2("QUIC stream %" PRIu64 " - Server reset the multi-request stream with error code %"
+			       PRIu64, s->id, code);
+			fr_bio_quic_mux_fail(my, code);
+			return;
+		}
+
+		case SSL_STREAM_STATE_CONN_CLOSED:
+			(void) fr_bio_quic_check_closed(my);
+			return;
+
+		default:
+			DEBUG2("QUIC stream %" PRIu64 " - Failed reading the multi-request stream", s->id);
+			break;
+		}
+
+		fr_bio_quic_mux_fail(my, my->cfg.error_protocol);
+		return;
+	}
+}
+
+/** Write data to the multi-request stream
+ *
+ *  OpenSSL takes as much as its stream buffer and flow control allow.  We keep the rest, after any data
+ *  which we already have, so that messages are never interleaved.
+ *
+ * @return
+ *	- 0 on success.
+ *	- -1 the stream has failed.
+ */
+static int fr_bio_quic_mux_write(fr_bio_quic_t *my, uint8_t const *data, size_t len)
+{
+	size_t sent = 0;
+
+	fr_assert(my->mux != NULL);
+
+	if (my->out_len == 0) {
+		fr_tls_log_clear();
+
+		if (!SSL_write_ex(my->mux->ssl, data, len, &sent)) {
+			if (SSL_get_error(my->mux->ssl, 0) != SSL_ERROR_WANT_WRITE) {
+				fr_tls_log_clear();
+				DEBUG2("QUIC stream %" PRIu64 " - Failed writing to the multi-request stream",
+				       my->mux->id);
+				fr_bio_quic_mux_fail(my, my->cfg.error_protocol);
+				return -1;
+			}
+			sent = 0;
+		}
+		fr_tls_log_clear();
+		fr_assert(sent <= len);
+	}
+
+	if (sent < len) {
+		MEM(my->out = talloc_realloc(my, my->out, uint8_t, my->out_len + (len - sent)));
+		memcpy(my->out + my->out_len, data + sent, len - sent);
+		my->out_len += len - sent;
+	}
+
+	return 0;
+}
+
+/** Give OpenSSL the data for the multi-request stream which it would not take before
+ *
+ */
+static void fr_bio_quic_mux_flush(fr_bio_quic_t *my)
+{
+	size_t sent = 0;
+
+	if (!my->mux || (my->out_len == 0)) return;
+
+	fr_tls_log_clear();
+
+	if (!SSL_write_ex(my->mux->ssl, my->out, my->out_len, &sent)) {
+		if (SSL_get_error(my->mux->ssl, 0) == SSL_ERROR_WANT_WRITE) {
+			fr_tls_log_clear();
+			return;
+		}
+
+		fr_tls_log_clear();
+		DEBUG2("QUIC stream %" PRIu64 " - Failed writing to the multi-request stream", my->mux->id);
+		fr_bio_quic_mux_fail(my, my->cfg.error_protocol);
+		return;
+	}
+	fr_tls_log_clear();
+
+	fr_assert(sent <= my->out_len);
+
+	if (sent < my->out_len) {
+		memmove(my->out, my->out + sent, my->out_len - sent);
+		my->out_len -= sent;
+		return;
+	}
+
+	TALLOC_FREE(my->out);
+	my->out_len = 0;
+}
+
+/** How many requests are waiting for responses, on all streams
+ *
+ */
+static inline CC_HINT(always_inline) uint32_t fr_bio_quic_in_progress(fr_bio_quic_t *my)
+{
+	return fr_dlist_num_elements(&my->waiting) + fr_dlist_num_elements(&my->streams);
+}
+
+/** Whether a write could send a request now
+ *
+ */
+static bool fr_bio_quic_writable(fr_bio_quic_t *my)
+{
+	uint64_t	avail = 0;
+	bool		have_stream;
+
+	have_stream = SSL_get_value_uint(my->conn, SSL_VALUE_CLASS_GENERIC, SSL_VALUE_QUIC_STREAM_BIDI_LOCAL_AVAIL,
+					 &avail) && (avail > 0);
+	fr_tls_log_clear();
+
+	if (my->cfg.stream_mode == FR_BIO_QUIC_STREAM_SINGLE) return have_stream;
+
+	if (fr_bio_quic_in_progress(my) >= my->cfg.max_outstanding) return false;
+
+	/*
+	 *	Below half of the limit, any message fits.
+	 */
+	if (my->out_len > (QUIC_MAX_PENDING / 2)) {
+		return have_stream && (my->cfg.stream_mode == FR_BIO_QUIC_STREAM_AUTO);
+	}
+
+	return have_stream || (my->mux != NULL);
+}
+
 /** Refuse every stream which the server opened
  *
  *  A bidirectional stream from the server is a request, which we did not ask for, so we refuse it.  A
@@ -404,6 +720,11 @@ static void fr_bio_quic_process(fr_bio_quic_t *my)
 
 		fr_bio_quic_stream_read(my, s);
 	}
+
+	if (my->state != FR_BIO_QUIC_OPEN) return;
+
+	fr_bio_quic_mux_flush(my);
+	fr_bio_quic_mux_read(my);
 }
 
 /** Check that the handshake gave us what we asked for
@@ -548,16 +869,11 @@ static void fr_bio_quic_event(fr_bio_quic_t *my)
 
 	if (my->state != FR_BIO_QUIC_OPEN) goto done;
 
-	if (my->write_blocked) {
-		uint64_t avail = 0;
+	if (my->write_blocked && fr_bio_quic_writable(my)) {
+		my->write_blocked = false;
 
-		if (SSL_get_value_uint(my->conn, SSL_VALUE_CLASS_GENERIC, SSL_VALUE_QUIC_STREAM_BIDI_LOCAL_AVAIL,
-				       &avail) && (avail > 0)) {
-			my->write_blocked = false;
-
-			if (my->cb.write_resume) (void) my->cb.write_resume(&my->bio);
-			if (!alive) return;
-		}
+		if (my->cb.write_resume) (void) my->cb.write_resume(&my->bio);
+		if (!alive) return;
 	}
 
 	while (fr_dlist_num_elements(&my->reset) > 0) {
@@ -745,7 +1061,41 @@ static ssize_t fr_bio_quic_write(fr_bio_t *bio, UNUSED void *packet_ctx, void co
 		return fr_bio_error(IO);
 	}
 
+	/*
+	 *	On the multi-request stream, each message must carry its own length.
+	 */
+	if ((my->cfg.stream_mode != FR_BIO_QUIC_STREAM_SINGLE) &&
+	    ((size < my->cfg.min_message_size) || (fr_bio_quic_mux_length(my, buffer) != size))) {
+		fr_strerror_printf("Message of %zu bytes has an invalid length field", size);
+		errno = EINVAL;
+		return fr_bio_error(IO);
+	}
+
 	fr_tls_log_clear();
+
+	/*
+	 *	Once we may use the multi-request stream, we limit the requests in progress, as the server
+	 *	limits them.  Without it, the server's stream limit is the limit.
+	 */
+	if ((my->cfg.stream_mode != FR_BIO_QUIC_STREAM_SINGLE) &&
+	    (fr_bio_quic_in_progress(my) >= my->cfg.max_outstanding)) goto blocked;
+
+	if (my->cfg.stream_mode == FR_BIO_QUIC_STREAM_MULTI) goto multi;
+
+	/*
+	 *	We need a stream for the multi-request stream, too.  So we keep the last one which the server
+	 *	gives us for it.
+	 */
+	if ((my->cfg.stream_mode == FR_BIO_QUIC_STREAM_AUTO) && !my->mux) {
+		uint64_t avail = 0;
+
+		if (SSL_get_value_uint(my->conn, SSL_VALUE_CLASS_GENERIC, SSL_VALUE_QUIC_STREAM_BIDI_LOCAL_AVAIL,
+				       &avail) && (avail <= 1)) {
+			fr_tls_log_clear();
+			goto multi;
+		}
+		fr_tls_log_clear();
+	}
 
 	stream = SSL_new_stream(my->conn, SSL_STREAM_FLAG_NO_BLOCK);
 	if (!stream) {
@@ -758,14 +1108,12 @@ static ssize_t fr_bio_quic_write(fr_bio_t *bio, UNUSED void *packet_ctx, void co
 		}
 
 		/*
-		 *	The server has not given us another stream.  The timer checks for MAX_STREAMS from the
-		 *	server, and calls the `write_resume` callback.
+		 *	The server has not given us another stream.  Use the multi-request stream, if we have
+		 *	one, or if we can open one later.
 		 */
-		if (!my->write_blocked) {
-			my->write_blocked = true;
-			if (my->cb.write_blocked) (void) my->cb.write_blocked(&my->bio);
-		}
-		return fr_bio_error(IO_WOULD_BLOCK);
+		if (my->cfg.stream_mode == FR_BIO_QUIC_STREAM_AUTO) goto multi;
+
+		goto blocked;
 	}
 
 	/*
@@ -800,6 +1148,65 @@ static ssize_t fr_bio_quic_write(fr_bio_t *bio, UNUSED void *packet_ctx, void co
 	fr_bio_quic_timer_reset(my, true);
 
 	return size;
+
+multi:
+	/*
+	 *	The server is not reading the multi-request stream.  Wait until it does.
+	 */
+	if ((my->out_len + size) > QUIC_MAX_PENDING) goto blocked;
+
+	if (!my->mux) {
+		stream = SSL_new_stream(my->conn, SSL_STREAM_FLAG_NO_BLOCK);
+		if (!stream) {
+			fr_tls_log_clear();
+
+			if (fr_bio_quic_check_closed(my)) {
+				fr_strerror_printf("%s", my->failure);
+				errno = ENOTCONN;
+				return fr_bio_error(IO);
+			}
+			goto blocked;
+		}
+
+		/*
+		 *	Partial writes, so that a full stream buffer never leaves OpenSSL holding part of a
+		 *	message which it wants us to write again.
+		 */
+		(void) SSL_set_mode(stream, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+		MEM(my->mux = talloc_zero(my, fr_bio_quic_stream_t));
+		my->mux->ssl = stream;
+		my->mux->id = SSL_get_stream_id(stream);
+		MEM(my->mux->data = talloc_array(my->mux, uint8_t, my->cfg.max_message_size));
+		talloc_set_destructor(my->mux, _fr_bio_quic_stream_free);
+
+		DEBUG3("QUIC stream %" PRIu64 " - Opened the multi-request stream", my->mux->id);
+	}
+
+	if (fr_bio_quic_mux_write(my, buffer, size) < 0) {
+		fr_strerror_const("Failed writing to the multi-request stream");
+		errno = EIO;
+		return fr_bio_error(IO);
+	}
+
+	MEM(s = talloc_zero(my, fr_bio_quic_stream_t));
+	MEM(s->match = talloc_memdup(s, ((uint8_t const *) buffer) + my->cfg.match_offset, my->cfg.match_len));
+	fr_dlist_insert_tail(&my->waiting, s);
+
+	fr_bio_quic_timer_reset(my, true);
+
+	return size;
+
+blocked:
+	/*
+	 *	The timer checks for MAX_STREAMS from the server, and for responses on the multi-request stream,
+	 *	and calls the `write_resume` callback.
+	 */
+	if (!my->write_blocked) {
+		my->write_blocked = true;
+		if (my->cb.write_blocked) (void) my->cb.write_blocked(&my->bio);
+	}
+	return fr_bio_error(IO_WOULD_BLOCK);
 }
 
 /** Reads and writes before the handshake has finished
@@ -834,6 +1241,10 @@ static void fr_bio_quic_shutdown_conn(fr_bio_quic_t *my, uint64_t error_code, ch
 	fr_dlist_talloc_free(&my->streams);
 	fr_dlist_talloc_free(&my->done);
 	fr_dlist_talloc_free(&my->reset);
+	fr_dlist_talloc_free(&my->waiting);
+	TALLOC_FREE(my->mux);
+	TALLOC_FREE(my->out);
+	my->out_len = 0;
 
 	/*
 	 *	A rapid shutdown sends CONNECTION_CLOSE at once.  We don't wait for the server, so the result
@@ -872,6 +1283,19 @@ void fr_bio_quic_cancel(fr_bio_quic_t *my, uint8_t const *match)
 
 		DEBUG3("QUIC stream %" PRIu64 " - Cancelling the request", s->id);
 		fr_bio_quic_stream_reset(my, s, my->cfg.error_cancelled);
+		return;
+	}
+
+	/*
+	 *	On the multi-request stream, we can only forget the request.  The response is discarded when it
+	 *	arrives, as it matches no request.
+	 */
+	fr_dlist_foreach(&my->waiting, fr_bio_quic_stream_t, s) {
+		if (memcmp(s->match, match, my->cfg.match_len) != 0) continue;
+
+		DEBUG3("QUIC - Forgetting a request on the multi-request stream");
+		fr_dlist_remove(&my->waiting, s);
+		talloc_free(s);
 		return;
 	}
 
@@ -928,6 +1352,8 @@ static int fr_bio_quic_destructor(fr_bio_quic_t *my)
 	fr_dlist_talloc_free(&my->streams);
 	fr_dlist_talloc_free(&my->done);
 	fr_dlist_talloc_free(&my->reset);
+	fr_dlist_talloc_free(&my->waiting);
+	TALLOC_FREE(my->mux);
 
 	if (my->conn) {
 		/*
@@ -995,6 +1421,15 @@ fr_bio_quic_t *fr_bio_quic_client_alloc(TALLOC_CTX *ctx, fr_bio_t *next, SSL_CTX
 		return NULL;
 	}
 
+	if ((cfg->stream_mode != FR_BIO_QUIC_STREAM_SINGLE) &&
+	    (!cfg->match_len || !cfg->length_len || (cfg->length_len > 4) || !cfg->max_outstanding ||
+	     (cfg->min_message_size < (cfg->length_offset + cfg->length_len)) ||
+	     (cfg->min_message_size < (cfg->match_offset + cfg->match_len)) ||
+	     (cfg->min_message_size > cfg->max_message_size))) {
+		fr_strerror_const("Invalid framing for a multi-request stream");
+		return NULL;
+	}
+
 	MEM(my = talloc_zero(ctx, fr_bio_quic_t));
 	my->fd = -1;
 	my->el = el;
@@ -1002,6 +1437,7 @@ fr_bio_quic_t *fr_bio_quic_client_alloc(TALLOC_CTX *ctx, fr_bio_t *next, SSL_CTX
 	fr_dlist_talloc_init(&my->streams, fr_bio_quic_stream_t, entry);
 	fr_dlist_talloc_init(&my->done, fr_bio_quic_stream_t, entry);
 	fr_dlist_talloc_init(&my->reset, fr_bio_quic_stream_t, entry);
+	fr_dlist_talloc_init(&my->waiting, fr_bio_quic_stream_t, entry);
 
 	/*
 	 *	Our own copies, so the caller's configuration can go away.

@@ -15,9 +15,9 @@ They are not yet wired into `make test`.
    remove any global `client` for 127.0.0.1 if you want to run the
    unknown-client test.
 4. Start the server: `radiusd -fxx -l stdout -d <raddb>`.
-5. `pip install aioquic`, then `python3 quic_test.py` (or `positive` / `negative`).
+5. `pip install aioquic`, then `python3 quic_test.py` (or `positive` / `multi` / `negative`).
 
-The tests expect `max_streams = 4` and `request_timeout = 2.0`, as in
+The tests expect `max_streams = 4`, `max_requests = 8` and `request_timeout = 2.0`, as in
 `server.conf`, and a `do_not_respond` for `User-Name == "drop"`.
 
 ## What is tested
@@ -29,8 +29,15 @@ The tests expect `max_streams = 4` and `request_timeout = 2.0`, as in
 * Unknown packet code and over-size packets reset the stream, and the connection keeps working.
 * Streams over `max_streams` are reset with EXCESSIVE_LOAD.
 * Incomplete requests are reset after `request_timeout`.
-* Length < 20, data after the packet, early FIN, malformed attributes and
-  unidirectional streams close the connection with PROTOCOL_ERROR.
+* Multi-request streams: several requests on one stream, answered on the
+  same stream and matched by Token, then FIN after the client's FIN; a stream
+  left open with requests sent over time; packets split across frames; a
+  discarded request on a multi-request stream is silent; an over-size packet
+  is skipped; an empty stream gets an empty response.
+* Requests over `max_requests` are refused with EXCESSIVE_LOAD.
+* Length < 20 (first or later packet), a partial packet before the FIN,
+  early FIN, malformed attributes and unidirectional streams close the
+  connection with PROTOCOL_ERROR.
 * Wrong ALPN, no client certificate, and a certificate from another CA are refused.
 
 ## Client tests (rlm_radius)
@@ -57,3 +64,14 @@ What was checked by hand:
   address when `server_name` is not set, fail the handshake.
 * Server down (ICMP unreachable) and server restart: the client reconnects.
 * No file descriptor leaks across reconnects, and valgrind is clean.
+* `multiplex = no`, `yes` and `auto` (the `quic` subsection of
+  `client.conf`): 300 requests with 100 in parallel are all correct in each
+  mode.  With `yes`, a discarded request waits for the proxy timeout, as the
+  draft requires a silent discard on a multi-request stream.
+
+`mock_server.py` is a small aioquic server which grants only a few streams
+(8 by default) and answers every request after a delay.  Point the
+`radius_quic` module at port 2085 to see the effect of `multiplex`: with
+`no`, requests wait for stream credit, and with `auto` or `yes` they share a
+stream.  With 100 parallel requests and a 1 second delay, `no` took 5.0s and
+`auto` 2.1s.

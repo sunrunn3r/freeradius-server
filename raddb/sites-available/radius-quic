@@ -58,8 +58,8 @@ server radius-quic {
 
 			#
 			#  max_packet_size:: The largest request which we
-			#  accept, up to 65535.  Larger requests are reset
-			#  with REQUEST_DISCARDED.
+			#  accept, up to 65535.  Larger requests are
+			#  discarded.
 			#
 #			max_packet_size = 4096
 
@@ -70,11 +70,28 @@ server radius-quic {
 #			max_connections = 256
 
 			#
-			#  max_streams:: The most requests in progress on
-			#  one connection.  New streams over this limit are
-			#  reset with EXCESSIVE_LOAD.
+			#  max_streams:: The most streams which a client
+			#  can have open at once on one connection.  New
+			#  streams over this limit are reset with
+			#  EXCESSIVE_LOAD.  The draft recommends at least
+			#  256.
 			#
-#			max_streams = 64
+			#  OpenSSL gives the client a new stream as soon as
+			#  we accept one, so this is the limit which clients
+			#  see in practice.
+			#
+#			max_streams = 256
+
+			#
+			#  max_requests:: The most requests in progress on
+			#  one connection, on all of its streams.  A client
+			#  may send many requests on one stream, so this is
+			#  separate from `max_streams`.  Requests over this
+			#  limit are discarded.  When the request is the only
+			#  one on its stream, the stream is reset with
+			#  EXCESSIVE_LOAD.
+			#
+#			max_requests = 256
 
 			#
 			#  handshake_timeout:: Close connections which have
@@ -84,7 +101,11 @@ server radius-quic {
 
 			#
 			#  request_timeout:: Reset streams which have not
-			#  delivered a complete request in this time.
+			#  delivered a complete packet in this time, after
+			#  its first octet.  Also reset new streams which
+			#  have delivered nothing in this time.  A stream
+			#  which has carried requests may stay open and
+			#  idle, as the client may send more on it.
 			#
 #			request_timeout = 5.0
 

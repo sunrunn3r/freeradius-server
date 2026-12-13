@@ -497,8 +497,11 @@ radius {
 		#
 		#  When the `udp` subsection contains a `quic` subsection, the
 		#  module sends packets over QUIC (draft-local-radext-radius-quic)
-		#  instead of DTLS.  Each request is sent on its own QUIC stream,
-		#  and the response comes back on the same stream.  RADIUS/QUIC is
+		#  instead of DTLS.  Each request is normally sent on its own QUIC
+		#  stream, and the response comes back on the same stream.  When
+		#  the home server allows only a few streams, requests can share
+		#  one long-lived stream, and the responses are matched by their
+		#  Token, see `multiplex` below.  RADIUS/QUIC is
 		#  always RADIUS/1.1 (RFC 9765), so there is no shared secret, and
 		#  the ALPN is `radius/1.1-quic`.
 		#
@@ -527,6 +530,24 @@ radius {
 		#  The connection uses the smaller of this value and the value of
 		#  the home server.  Allowed values are 10 to 86400 seconds.
 		#
+		#  multiplex:: How requests are put onto streams.
+		#
+		#  [options="header,autowidth"]
+		#  |===
+		#  | Value | Description
+		#  | no    | Each request has its own stream.  When the home
+		#            server allows no more streams, requests wait.
+		#  | yes   | All requests share one long-lived stream.
+		#  | auto  | Each request has its own stream.  When the home
+		#            server allows no more streams, requests share one
+		#            long-lived stream.
+		#  |===
+		#
+		#  The default is `auto`.  At most 256 requests are in progress
+		#  on a connection when the shared stream may be used.  A home
+		#  server which discards a request on the shared stream does not
+		#  say so, so the request waits for its timeout.
+		#
 		#  NOTE: OpenSSL does not send QUIC stateless resets.  When a home
 		#  server restarts, a connection to it is only noticed to be dead
 		#  after the idle timeout, unless `status_check` is used.
@@ -534,6 +555,7 @@ radius {
 ##		quic {
 ##			server_name = "radius.example.com"
 ##			idle_timeout = 600
+##			multiplex = auto
 ##		}
 	}
 

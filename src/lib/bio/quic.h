@@ -18,7 +18,7 @@
 /**
  * $Id$
  * @file lib/bio/quic.h
- * @brief Binary IO abstraction for a QUIC client, with one message per stream.
+ * @brief Binary IO abstraction for a QUIC client, with one message per stream, or many.
  *
  * @copyright 2026 Network RADIUS SAS (legal@networkradius.com)
  */
@@ -32,10 +32,26 @@ RCSIDH(lib_bio_quic_h, "$Id$")
 
 typedef struct fr_bio_quic_s fr_bio_quic_t;
 
+/** How requests are put onto streams
+ *
+ */
+typedef enum {
+	FR_BIO_QUIC_STREAM_SINGLE = 0,		//!< One request per stream.
+	FR_BIO_QUIC_STREAM_MULTI,		//!< All requests on one long-lived stream, framed by their
+						///< length, and matched by their `match` bytes.
+	FR_BIO_QUIC_STREAM_AUTO			//!< One request per stream, and the long-lived stream when the
+						///< server has not given us enough streams.
+} fr_bio_quic_stream_mode_t;
+
 /** Configuration for a QUIC client bio
  *
- *  Each write opens a new bidirectional stream, sends the message, and ends the stream.  Each read returns
- *  one complete response, i.e. everything which the peer sent on one stream before ending it.
+ *  With single-request streams, each write opens a new bidirectional stream, sends the message, and ends
+ *  the stream.  Each read returns one complete response, i.e. everything which the peer sent on one stream
+ *  before ending it.
+ *
+ *  With a multi-request stream, each write sends the message on one stream which stays open.  The server
+ *  sends the responses on the same stream, one after another, in any order.  Each message carries its own
+ *  length, at `length_offset`.
  */
 typedef struct {
 	char const	*server_name;		//!< Sent as SNI, and checked against the server certificate.
@@ -47,6 +63,15 @@ typedef struct {
 
 	size_t		match_offset;		//!< A response must echo `match_len` bytes of its request,
 	size_t		match_len;		//!< starting at `match_offset`.  Zero `match_len` for no check.
+
+	fr_bio_quic_stream_mode_t stream_mode;	//!< How requests are put onto streams.  Anything other than
+						///< FR_BIO_QUIC_STREAM_SINGLE needs `match_len` and `length_len`.
+	size_t		length_offset;		//!< Where the length of a message is, in network byte order,
+	size_t		length_len;		//!< and how many bytes it has (1 to 4).
+	size_t		min_message_size;	//!< The smallest valid message.  It must contain the length and
+						///< the match bytes.
+	uint32_t	max_outstanding;	//!< The most requests waiting for responses, on all streams,
+						///< when the multi-request stream may be used.
 
 	fr_time_delta_t	idle_timeout;		//!< QUIC max_idle_timeout which we ask for.  0 for the default.
 

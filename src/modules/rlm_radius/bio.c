@@ -1235,6 +1235,11 @@ static int conn_quic_alloc(bio_handle_t *h)
 						       .max_message_size = inst->max_packet_size,
 						       .match_offset = 4,	/* the RADIUS/1.1 Token */
 						       .match_len = 4,
+						       .stream_mode = inst->quic_stream_mode,
+						       .length_offset = 2,	/* the RADIUS Length field */
+						       .length_len = 2,
+						       .min_message_size = RADIUS_HEADER_LENGTH,
+						       .max_outstanding = FR_RADIUS_QUIC_MAX_OUTSTANDING,
 						       .idle_timeout = inst->quic_idle_timeout,
 						       .error_protocol = FR_RADIUS_QUIC_PROTOCOL_ERROR,
 						       .error_cancelled = FR_RADIUS_QUIC_REQUEST_CANCELLED,

@@ -19,20 +19,26 @@
  * @file proto_radius_quic.c
  * @brief RADIUS handler for QUIC (experimental, draft-local-radext-radius-quic).
  *
- * RADIUS/QUIC carries one RADIUS/1.1 (RFC 9765) request per client-initiated bidirectional QUIC stream.
- * The client sends the request then a FIN.  The server sends the response on the same stream, then a FIN.
- * When the server discards a request, it resets the stream with REQUEST_DISCARDED.
+ * RADIUS/QUIC carries RADIUS/1.1 (RFC 9765) requests on client-initiated bidirectional QUIC streams.  Usually
+ * a stream carries one request: the client sends the request then a FIN, and the server sends the response on
+ * the same stream, then a FIN.  A client may also send many requests on one stream ("multi-request stream"),
+ * and match the responses by Token.  The server sends each response on the stream of its request, as one
+ * whole packet, and sends the FIN once the client has sent its FIN, and every request has been answered or
+ * discarded.
+ *
+ * When the server discards the only request on a stream, it resets the stream with REQUEST_DISCARDED.  On a
+ * multi-request stream, or before we know how many requests the stream carries, it discards silently.
  *
  * This transport looks like an unconnected UDP socket to the master IO handler.  There is one UDP socket,
  * and OpenSSL demultiplexes the QUIC connections and streams on it.  So:
  *
  * - mod_read() returns one complete request from whichever stream has one, with the address of the
  *   connection which carried it.
- * - mod_track_create() links the master's tracking entry to the stream, so that mod_write() can send the
- *   response on the stream which carried the request.  A tracking entry and a stream point to each other,
- *   and each one's destructor clears the other's pointer.  So neither can dangle.
- * - When the master frees a tracking entry for a request which got no response, the destructor resets the
- *   stream with REQUEST_DISCARDED.
+ * - mod_track_create() links the master's tracking entry to the request, so that mod_write() can send the
+ *   response on the stream which carried the request.  A tracking entry and a request point to each other,
+ *   and each one's destructor clears the other's pointer.  So neither can dangle.  A request is a talloc
+ *   child of its stream, and the stream frees its requests first.
+ * - When the master frees a tracking entry for a request which got no response, the request is discarded.
  *
  * Clients are authenticated in two ways.  The TLS handshake requires a client certificate which chains to
  * the configured CA.  After the handshake, the source IP address of the connection must match a configured
@@ -40,6 +46,10 @@
  *
  * Every SSL object belongs to one talloc'd structure, whose destructor frees it.  Streams are freed before
  * their connection, and connections before the listener.
+ *
+ * Memory use is bounded.  Each connection has at most max_streams streams and max_requests requests in
+ * progress.  Each stream buffers at most one partial request of max_packet_size.  Each connection buffers at
+ * most QUIC_MAX_PENDING of responses which OpenSSL has not yet taken.
  *
  * @copyright 2026 The FreeRADIUS server project.
  */
@@ -65,6 +75,7 @@ typedef struct proto_radius_quic_thread_s proto_radius_quic_thread_t;
 typedef struct proto_radius_quic_conn_s proto_radius_quic_conn_t;
 typedef struct proto_radius_quic_stream_s proto_radius_quic_stream_t;
 typedef struct proto_radius_quic_track_s proto_radius_quic_track_t;
+typedef struct proto_radius_quic_request_s proto_radius_quic_request_t;
 #else
 typedef struct {
 	int				unused;
@@ -86,12 +97,13 @@ typedef struct {
 	uint32_t			max_attributes;		//!< Limit maximum decodable attributes.
 
 	uint32_t			max_connections;	//!< Most QUIC connections on this listener.
-	uint32_t			max_streams;		//!< Most requests in progress on one connection.
+	uint32_t			max_streams;		//!< Most streams open at once on one connection.
+	uint32_t			max_requests;		//!< Most requests in progress on one connection.
 
 	fr_time_delta_t			handshake_timeout;	//!< Close connections which take longer to
 								///< complete the handshake.
 	fr_time_delta_t			request_timeout;	//!< Reset streams which take longer to deliver
-								///< a complete request.
+								///< a complete packet.
 
 	uint16_t			port;			//!< Port to listen on.
 
@@ -123,7 +135,8 @@ static const conf_parser_t quic_listen_config[] = {
 	{ FR_CONF_OFFSET("max_attributes", proto_radius_quic_t, max_attributes), .dflt = STRINGIFY(RADIUS_MAX_ATTRIBUTES) } ,
 
 	{ FR_CONF_OFFSET("max_connections", proto_radius_quic_t, max_connections), .dflt = "256" } ,
-	{ FR_CONF_OFFSET("max_streams", proto_radius_quic_t, max_streams), .dflt = "64" } ,
+	{ FR_CONF_OFFSET("max_streams", proto_radius_quic_t, max_streams), .dflt = "256" } ,
+	{ FR_CONF_OFFSET("max_requests", proto_radius_quic_t, max_requests), .dflt = "256" } ,
 
 	{ FR_CONF_OFFSET("handshake_timeout", proto_radius_quic_t, handshake_timeout), .dflt = "10.0" } ,
 	{ FR_CONF_OFFSET("request_timeout", proto_radius_quic_t, request_timeout), .dflt = "5.0" } ,
@@ -138,16 +151,23 @@ static const conf_parser_t quic_listen_config[] = {
 };
 
 #ifdef WITH_TLS_QUIC
-/** States of a stream
+/** States of the receive side of a stream
  *
  */
 typedef enum {
-	QUIC_STREAM_READ_HEADER = 0,				//!< Reading the RADIUS header.
+	QUIC_STREAM_READ_HEADER = 0,				//!< Reading the RADIUS header of the next packet.
 	QUIC_STREAM_READ_BODY,					//!< Reading the rest of the packet.
-	QUIC_STREAM_READ_FIN,					//!< Packet complete, waiting for the FIN.
-	QUIC_STREAM_READY,					//!< Waiting for mod_read() to return it.
-	QUIC_STREAM_PROCESSING					//!< The master has the request.
+	QUIC_STREAM_READ_SKIP,					//!< Skipping a packet which is too large.
+	QUIC_STREAM_READ_DONE					//!< The client sent the FIN.
 } proto_radius_quic_stream_state_t;
+
+/** States of a request
+ *
+ */
+typedef enum {
+	QUIC_REQUEST_READY = 0,					//!< Waiting for mod_read() to return it.
+	QUIC_REQUEST_PROCESSING					//!< The master has the request.
+} proto_radius_quic_request_state_t;
 
 /** States of a connection
  *
@@ -158,29 +178,58 @@ typedef enum {
 	QUIC_CONN_CLOSING					//!< We sent CONNECTION_CLOSE.
 } proto_radius_quic_conn_state_t;
 
-/** One request / response exchange
+/** One complete request, from when we have read it until it is answered or discarded
+ *
+ */
+struct proto_radius_quic_request_s {
+	proto_radius_quic_stream_t	*stream;		//!< Which carried the request, and is our parent.
+	proto_radius_quic_track_t	*track;			//!< The master's tracking entry, while it has the
+								///< request.
+	proto_radius_quic_request_state_t state;
+
+	uint8_t				*packet;		//!< The request, until mod_read() returns it.
+	size_t				packet_len;		//!< From the Length field.
+	fr_time_t			recv_time;		//!< When the request was complete.
+
+	fr_dlist_t			stream_entry;		//!< In stream->requests.
+	fr_dlist_t			ready_entry;		//!< In thread->ready, while QUIC_REQUEST_READY.
+};
+
+/** One client-initiated bidirectional stream, carrying one or more requests
  *
  */
 struct proto_radius_quic_stream_s {
 	SSL				*ssl;			//!< The QUIC stream.
 	proto_radius_quic_conn_t	*conn;			//!< The connection which carries this stream.
-	proto_radius_quic_track_t	*track;			//!< The master's tracking entry, while it has the
-								///< request.
 
 	uint64_t			id;			//!< QUIC stream ID.
 	proto_radius_quic_stream_state_t state;
 
 	uint8_t				header[RADIUS_HEADER_LENGTH];	//!< Until we know the length.
-	uint8_t				*packet;		//!< The whole request, once we know the length.
+	uint8_t				*packet;		//!< The packet being read, once we know the length.
 	size_t				packet_len;		//!< From the Length field.
-	size_t				received;		//!< How much of the request we have.
+	size_t				received;		//!< How much of the packet we have.
 
 	fr_time_t			created;		//!< When the client opened the stream.
-	fr_time_t			recv_time;		//!< When the request was complete.
+	fr_time_t			packet_start;		//!< When we received the first octet of the packet
+								///< being read.
+
+	uint32_t			num_read;		//!< Packets read from this stream.
+	uint32_t			num_answered;		//!< Responses sent on this stream.
+	fr_radius_quic_error_t		discard_code;		//!< Why the last request was discarded.
+
+	fr_dlist_head_t			requests;		//!< Requests in progress, which we must answer
+								///< or discard before we send the FIN.
+
+	uint8_t				*out;			//!< Responses which OpenSSL has not yet taken.
+	size_t				out_len;
+
+	bool				reading;		//!< In conn->reading.
+	bool				writing;		//!< In conn->writing.
 
 	fr_dlist_t			conn_entry;		//!< In conn->streams.
-	fr_dlist_t			state_entry;		//!< In conn->reading or thread->ready.
-	fr_dlist_head_t			*state_list;		//!< Which list state_entry is in, if any.
+	fr_dlist_t			read_entry;		//!< In conn->reading.
+	fr_dlist_t			write_entry;		//!< In conn->writing.
 };
 
 /** One QUIC connection from a client
@@ -202,7 +251,12 @@ struct proto_radius_quic_conn_s {
 	fr_dlist_head_t			streams;		//!< All of our streams.
 	uint32_t			num_streams;
 
-	fr_dlist_head_t			reading;		//!< Streams which are reading a request.
+	uint32_t			num_requests;		//!< Requests in progress, on all streams.
+	size_t				out_len;		//!< Responses which OpenSSL has not yet taken, on all
+								///< streams.
+
+	fr_dlist_head_t			reading;		//!< Streams which the client has not finished.
+	fr_dlist_head_t			writing;		//!< Streams which have responses to flush.
 
 	fr_dlist_t			entry;			//!< In thread->conns.
 };
@@ -214,7 +268,8 @@ struct proto_radius_quic_conn_s {
 struct proto_radius_quic_track_s {
 	uint64_t			conn_number;		//!< proto_radius_quic_conn_t number.
 	uint64_t			stream_id;		//!< QUIC stream ID.
-	proto_radius_quic_stream_t	*stream;		//!< NULL once the stream is gone.
+	uint32_t			token;			//!< RADIUS/1.1 Token.
+	proto_radius_quic_request_t	*request;		//!< NULL once the request is answered or gone.
 };
 
 /** The QUIC state of one listener
@@ -240,9 +295,9 @@ struct proto_radius_quic_thread_s {
 	uint32_t			num_conns;
 	uint64_t			next_conn_number;
 
-	fr_dlist_head_t			ready;			//!< Streams which have a complete request.
+	fr_dlist_head_t			ready;			//!< Requests for mod_read() to return.
 
-	proto_radius_quic_stream_t	*current;		//!< Returned by the last mod_read(), and not yet
+	proto_radius_quic_request_t	*current;		//!< Returned by the last mod_read(), and not yet
 								///< linked by mod_track_create().
 };
 
@@ -265,32 +320,63 @@ typedef struct proto_radius_quic_state_s {
  */
 #define QUIC_CLOSING_TIMEOUT	fr_time_delta_from_sec(5)
 
+/** The most response data which we buffer for a connection, when OpenSSL will not take more
+ *
+ * OpenSSL only refuses data when the client does not read its streams.  While we buffer any, we also stop
+ * reading requests from the connection, so a client which does not read cannot make us buffer much.
+ */
+#define QUIC_MAX_PENDING	(1 << 20)
+
 static void quic_timer_reset(proto_radius_quic_thread_t *thread);
 
-/** Take a stream off its state list
+/** Free a request, and unlink it from everything which points to it
  *
  */
-static inline CC_HINT(always_inline) void quic_stream_state_list_remove(proto_radius_quic_stream_t *stream)
+static int _quic_request_free(proto_radius_quic_request_t *request)
 {
-	if (!stream->state_list) return;
+	proto_radius_quic_stream_t	*stream = request->stream;
+	proto_radius_quic_conn_t	*conn = stream->conn;
+	proto_radius_quic_thread_t	*thread = conn->thread;
 
-	fr_dlist_remove(stream->state_list, stream);
-	stream->state_list = NULL;
+	if (request->track) {
+		request->track->request = NULL;
+		request->track = NULL;
+	}
+
+	if (thread->current == request) thread->current = NULL;
+
+	if (request->state == QUIC_REQUEST_READY) fr_dlist_remove(&thread->ready, request);
+
+	fr_dlist_remove(&stream->requests, request);
+	fr_assert(conn->num_requests > 0);
+	conn->num_requests--;
+
+	return 0;
 }
 
-/** Put a stream on a state list
+/** Stop reading a stream
  *
  */
-static inline CC_HINT(always_inline) void quic_stream_state_list_insert(fr_dlist_head_t *list,
-									  proto_radius_quic_stream_t *stream)
+static inline CC_HINT(always_inline) void quic_stream_reading_remove(proto_radius_quic_stream_t *stream)
 {
-	quic_stream_state_list_remove(stream);
+	if (!stream->reading) return;
 
-	fr_dlist_insert_tail(list, stream);
-	stream->state_list = list;
+	fr_dlist_remove(&stream->conn->reading, stream);
+	stream->reading = false;
 }
 
-/** Free a stream, and unlink it from everything which points to it
+/** Stop flushing a stream
+ *
+ */
+static inline CC_HINT(always_inline) void quic_stream_writing_remove(proto_radius_quic_stream_t *stream)
+{
+	if (!stream->writing) return;
+
+	fr_dlist_remove(&stream->conn->writing, stream);
+	stream->writing = false;
+}
+
+/** Free a stream, its requests, and unlink it from everything which points to it
  *
  * If the send part of the stream is not finished, SSL_free() resets it.  Callers which want a specific error
  * code reset the stream first.
@@ -298,16 +384,19 @@ static inline CC_HINT(always_inline) void quic_stream_state_list_insert(fr_dlist
 static int _quic_stream_free(proto_radius_quic_stream_t *stream)
 {
 	proto_radius_quic_conn_t	*conn = stream->conn;
-	proto_radius_quic_thread_t	*thread = conn->thread;
+	proto_radius_quic_request_t	*request;
 
-	if (stream->track) {
-		stream->track->stream = NULL;
-		stream->track = NULL;
-	}
+	/*
+	 *	The requests point to the stream and the connection, so they have to go first.
+	 */
+	while ((request = fr_dlist_head(&stream->requests)) != NULL) talloc_free(request);
 
-	if (thread->current == stream) thread->current = NULL;
+	quic_stream_reading_remove(stream);
+	quic_stream_writing_remove(stream);
 
-	quic_stream_state_list_remove(stream);
+	fr_assert(conn->out_len >= stream->out_len);
+	conn->out_len -= stream->out_len;
+	stream->out_len = 0;
 
 	fr_dlist_remove(&conn->streams, stream);
 	fr_assert(conn->num_streams > 0);
@@ -321,6 +410,7 @@ static int _quic_stream_free(proto_radius_quic_stream_t *stream)
 
 /** Reset the send part of a stream with an error code, and free it
  *
+ * This also discards every request in progress on the stream.
  */
 static void quic_stream_reset(proto_radius_quic_stream_t *stream, fr_radius_quic_error_t code)
 {
@@ -338,6 +428,95 @@ static void quic_stream_reset(proto_radius_quic_stream_t *stream, fr_radius_quic
 	}
 
 	talloc_free(stream);
+}
+
+/** Finish a stream once the client has sent its FIN, and every request on it is answered or discarded
+ *
+ * When the stream carried one request, and we discarded it, we reset the stream so that the client knows at
+ * once.  Otherwise we send the FIN.  We cannot reset a stream with a discarded request before we see the
+ * client's FIN, as the stream may carry more requests.
+ *
+ * @return
+ *	- 0 the stream is not finished.
+ *	- -1 the stream has been freed.
+ */
+static int quic_stream_finish(proto_radius_quic_stream_t *stream)
+{
+	if (stream->state != QUIC_STREAM_READ_DONE) return 0;
+	if ((fr_dlist_num_elements(&stream->requests) > 0) || (stream->out_len > 0)) return 0;
+
+	if ((stream->num_read == 1) && (stream->num_answered == 0)) {
+		quic_stream_reset(stream, stream->discard_code);
+		return -1;
+	}
+
+	/*
+	 *	Any error means that the client has gone away, so there is nothing more to do.
+	 */
+	if (SSL_stream_conclude(stream->ssl, 0) != 1) fr_tls_log_clear();
+
+	talloc_free(stream);
+	return -1;
+}
+
+/** Discard a request, without a response
+ *
+ * The caller must not use the stream after this, as it may have been freed.
+ */
+static void quic_request_discard(proto_radius_quic_request_t *request, fr_radius_quic_error_t code)
+{
+	proto_radius_quic_stream_t *stream = request->stream;
+
+	stream->discard_code = code;
+	talloc_free(request);
+
+	(void) quic_stream_finish(stream);
+}
+
+/** Give OpenSSL the responses which it would not take before
+ *
+ * @return
+ *	- 0 the stream is still open.
+ *	- -1 the stream has been freed.
+ */
+static int quic_stream_flush(proto_radius_quic_stream_t *stream)
+{
+	size_t sent = 0;
+
+	fr_assert(stream->out_len > 0);
+
+	if (SSL_write_ex(stream->ssl, stream->out, stream->out_len, &sent) != 1) {
+		if (SSL_get_error(stream->ssl, 0) == SSL_ERROR_WANT_WRITE) {
+			fr_tls_log_clear();
+			return 0;
+		}
+
+		/*
+		 *	The client sent STOP_SENDING, or the connection is closing.
+		 */
+		fr_tls_log_clear();
+		DEBUG2("proto_radius_quic - Failed writing responses on stream %" PRIu64 " of connection %s",
+		       stream->id, stream->conn->name);
+		talloc_free(stream);
+		return -1;
+	}
+
+	fr_assert(sent <= stream->out_len);
+
+	fr_assert(stream->conn->out_len >= sent);
+	stream->conn->out_len -= sent;
+
+	if (sent < stream->out_len) {
+		memmove(stream->out, stream->out + sent, stream->out_len - sent);
+		stream->out_len -= sent;
+		return 0;
+	}
+
+	TALLOC_FREE(stream->out);
+	stream->out_len = 0;
+	quic_stream_writing_remove(stream);
+
+	return quic_stream_finish(stream);
 }
 
 /** Free a connection, its streams, and the QUIC connection
@@ -579,6 +758,8 @@ static void quic_conns_accept(proto_radius_quic_thread_t *thread)
 		 *	All streams are accepted with SSL_accept_stream().  There is no default stream.
 		 */
 		if ((SSL_set_blocking_mode(ssl, 0) != 1) ||
+		    !(SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER) &
+		      SSL_MODE_ENABLE_PARTIAL_WRITE) ||
 		    (SSL_set_default_stream_mode(ssl, SSL_DEFAULT_STREAM_MODE_NONE) != 1) ||
 		    (SSL_set_incoming_stream_policy(ssl, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0) != 1)) {
 			SSL_free(ssl);
@@ -603,7 +784,8 @@ static void quic_conns_accept(proto_radius_quic_thread_t *thread)
 		};
 		conn->name = talloc_typed_asprintf(conn, "%" PRIu64 " (handshake)", conn->number);
 		fr_dlist_init(&conn->streams, proto_radius_quic_stream_t, conn_entry);
-		fr_dlist_init(&conn->reading, proto_radius_quic_stream_t, state_entry);
+		fr_dlist_init(&conn->reading, proto_radius_quic_stream_t, read_entry);
+		fr_dlist_init(&conn->writing, proto_radius_quic_stream_t, write_entry);
 		fr_dlist_insert_tail(&thread->conns, conn);
 		thread->num_conns++;
 		talloc_set_destructor(conn, _quic_conn_free);
@@ -675,23 +857,26 @@ static int quic_streams_accept(proto_radius_quic_conn_t *conn)
 			.id = SSL_get_stream_id(ssl),
 			.state = QUIC_STREAM_READ_HEADER,
 			.created = fr_time(),
+			.discard_code = FR_RADIUS_QUIC_REQUEST_DISCARDED,
 		};
+		fr_dlist_init(&stream->requests, proto_radius_quic_request_t, stream_entry);
 		fr_dlist_insert_tail(&conn->streams, stream);
 		conn->num_streams++;
 		talloc_set_destructor(stream, _quic_stream_free);
 
 		/*
-		 *	Too many requests in progress.  Tell the client that we're busy.
+		 *	Too many streams open.  Tell the client that we're busy.
 		 */
 		if (conn->num_streams > thread->inst->max_streams) {
-			RATE_LIMIT_GLOBAL(WARN, "proto_radius_quic - Connection %s has too many requests in "
-					  "progress (max_streams = %u)", conn->name, thread->inst->max_streams);
+			RATE_LIMIT_GLOBAL(WARN, "proto_radius_quic - Connection %s has too many streams open "
+					  "(max_streams = %u)", conn->name, thread->inst->max_streams);
 			thread->stats.total_packets_dropped++;
 			quic_stream_reset(stream, FR_RADIUS_QUIC_EXCESSIVE_LOAD);
 			continue;
 		}
 
-		quic_stream_state_list_insert(&conn->reading, stream);
+		fr_dlist_insert_tail(&conn->reading, stream);
+		stream->reading = true;
 	}
 
 	fr_tls_log_clear();
@@ -701,7 +886,7 @@ static int quic_streams_accept(proto_radius_quic_conn_t *conn)
 /** What to do after an SSL_read_ex() on a stream fails
  *
  * @return
- *	- 0 wait for more data.
+ *	- 0 wait for more data, or the client has finished the stream.
  *	- -1 the stream or the connection has been freed or closed.
  */
 static int quic_stream_read_failed(proto_radius_quic_stream_t *stream)
@@ -713,11 +898,17 @@ static int quic_stream_read_failed(proto_radius_quic_stream_t *stream)
 		return 0;
 
 	/*
-	 *	The client sent a FIN before the end of the packet.
+	 *	The client sent the FIN.  It must be between packets.
 	 */
 	case SSL_ERROR_ZERO_RETURN:
-		quic_conn_protocol_error(conn, "Stream ended before the end of the packet");
-		return -1;
+		if ((stream->state != QUIC_STREAM_READ_HEADER) || (stream->received != 0)) {
+			quic_conn_protocol_error(conn, "Stream ended before the end of the packet");
+			return -1;
+		}
+
+		stream->state = QUIC_STREAM_READ_DONE;
+		quic_stream_reading_remove(stream);
+		return quic_stream_finish(stream);
 
 	default:
 		break;
@@ -726,7 +917,8 @@ static int quic_stream_read_failed(proto_radius_quic_stream_t *stream)
 	fr_tls_log_clear();
 
 	/*
-	 *	The client reset the stream, or the connection is closing.  Either way, there's no request.
+	 *	The client reset the stream, or the connection is closing.  Either way, nobody will read any
+	 *	responses on this stream.
 	 */
 	if (SSL_get_stream_read_state(stream->ssl) == SSL_STREAM_STATE_RESET_REMOTE) {
 		DEBUG2("proto_radius_quic - Client reset stream %" PRIu64 " on connection %s",
@@ -737,21 +929,62 @@ static int quic_stream_read_failed(proto_radius_quic_stream_t *stream)
 	return -1;
 }
 
-/** Read as much of a request as we can from a stream
+/** Queue the packet which a stream has just read, for mod_read() to return
  *
- * The request is the RADIUS header, the rest of the packet as given by the Length field, and then the FIN.
- * Anything else is a protocol error, which closes the connection.
+ */
+static void quic_request_alloc(proto_radius_quic_stream_t *stream, fr_time_t now)
+{
+	proto_radius_quic_conn_t	*conn = stream->conn;
+	proto_radius_quic_thread_t	*thread = conn->thread;
+	proto_radius_quic_request_t	*request;
+
+	if (stream->num_read < UINT32_MAX) stream->num_read++;
+
+	/*
+	 *	A client can send many requests on one stream, so we limit the requests per connection
+	 *	separately from the streams.
+	 */
+	if (conn->num_requests >= thread->inst->max_requests) {
+		RATE_LIMIT_GLOBAL(WARN, "proto_radius_quic - Connection %s has too many requests in progress "
+				  "(max_requests = %u)", conn->name, thread->inst->max_requests);
+		thread->stats.total_packets_dropped++;
+		stream->discard_code = FR_RADIUS_QUIC_EXCESSIVE_LOAD;
+		TALLOC_FREE(stream->packet);
+		return;
+	}
+
+	MEM(request = talloc_zero(stream, proto_radius_quic_request_t));
+	*request = (proto_radius_quic_request_t) {
+		.stream = stream,
+		.state = QUIC_REQUEST_READY,
+		.packet = talloc_steal(request, stream->packet),
+		.packet_len = stream->packet_len,
+		.recv_time = now,
+	};
+	stream->packet = NULL;
+
+	fr_dlist_insert_tail(&stream->requests, request);
+	fr_dlist_insert_tail(&thread->ready, request);
+	conn->num_requests++;
+	talloc_set_destructor(request, _quic_request_free);
+}
+
+/** Read as many packets as we can from a stream
+ *
+ * Each packet is the RADIUS header, and the rest of the packet as given by the Length field.  The next packet
+ * starts at the next octet.  The client may send the FIN between packets.  A FIN in the middle of a packet,
+ * or a Length field of less than 20, is a protocol error, which closes the connection.
  *
  * @return
- *	- 0 the stream is still reading, or the request is now complete.
+ *	- 0 the stream is still open.
  *	- -1 the stream or the connection has been freed or closed.
  */
-static int quic_stream_read(proto_radius_quic_stream_t *stream)
+static int quic_stream_read(proto_radius_quic_stream_t *stream, fr_time_t now)
 {
 	proto_radius_quic_thread_t	*thread = stream->conn->thread;
 	proto_radius_quic_t const	*inst = thread->inst;
-	size_t				got;
-	uint8_t				extra;
+	size_t				got, want;
+	uint8_t				skip[256];
 
 	while (true) switch (stream->state) {
 	case QUIC_STREAM_READ_HEADER:
@@ -759,6 +992,8 @@ static int quic_stream_read(proto_radius_quic_stream_t *stream)
 				sizeof(stream->header) - stream->received, &got) != 1) {
 			return quic_stream_read_failed(stream);
 		}
+
+		if (stream->received == 0) stream->packet_start = now;
 
 		stream->received += got;
 		if (stream->received < sizeof(stream->header)) continue;
@@ -770,54 +1005,60 @@ static int quic_stream_read(proto_radius_quic_stream_t *stream)
 		}
 
 		/*
-		 *	It's a valid packet length, but we were told not to accept packets this large.
+		 *	It's a valid packet length, but we were told not to accept packets this large.  We read
+		 *	and discard it, as the stream may carry more packets.
 		 */
 		if (stream->packet_len > inst->max_packet_size) {
 			RATE_LIMIT_GLOBAL(INFO, "proto_radius_quic - Discarding packet of length %zu "
 					  "on connection %s, which is larger than max_packet_size (%u)",
 					  stream->packet_len, stream->conn->name, inst->max_packet_size);
 			thread->stats.total_packets_dropped++;
-			quic_stream_reset(stream, FR_RADIUS_QUIC_REQUEST_DISCARDED);
-			return -1;
+			stream->state = QUIC_STREAM_READ_SKIP;
+			continue;
 		}
 
 		MEM(stream->packet = talloc_array(stream, uint8_t, stream->packet_len));
 		memcpy(stream->packet, stream->header, sizeof(stream->header));
 
-		stream->state = (stream->packet_len > RADIUS_HEADER_LENGTH) ? QUIC_STREAM_READ_BODY :
-									      QUIC_STREAM_READ_FIN;
+		stream->state = QUIC_STREAM_READ_BODY;
 		continue;
 
 	case QUIC_STREAM_READ_BODY:
-		fr_assert(stream->received < stream->packet_len);
+		if (stream->received < stream->packet_len) {
+			if (SSL_read_ex(stream->ssl, stream->packet + stream->received,
+					stream->packet_len - stream->received, &got) != 1) {
+				return quic_stream_read_failed(stream);
+			}
 
-		if (SSL_read_ex(stream->ssl, stream->packet + stream->received,
-				stream->packet_len - stream->received, &got) != 1) {
-			return quic_stream_read_failed(stream);
+			stream->received += got;
+			if (stream->received < stream->packet_len) continue;
 		}
 
-		stream->received += got;
-		if (stream->received == stream->packet_len) stream->state = QUIC_STREAM_READ_FIN;
+		quic_request_alloc(stream, now);
+
+		stream->received = 0;
+		stream->state = QUIC_STREAM_READ_HEADER;
 		continue;
 
-	/*
-	 *	The packet must be followed by the FIN, and nothing else.
-	 */
-	case QUIC_STREAM_READ_FIN:
-		if (SSL_read_ex(stream->ssl, &extra, sizeof(extra), &got) == 1) {
-			quic_conn_protocol_error(stream->conn, "Data after the end of the packet");
-			return -1;
+	case QUIC_STREAM_READ_SKIP:
+		if (stream->received < stream->packet_len) {
+			want = stream->packet_len - stream->received;
+			if (want > sizeof(skip)) want = sizeof(skip);
+
+			if (SSL_read_ex(stream->ssl, skip, want, &got) != 1) return quic_stream_read_failed(stream);
+
+			stream->received += got;
+			if (stream->received < stream->packet_len) continue;
 		}
 
-		if (SSL_get_error(stream->ssl, 0) != SSL_ERROR_ZERO_RETURN) return quic_stream_read_failed(stream);
+		if (stream->num_read < UINT32_MAX) stream->num_read++;
+		stream->discard_code = FR_RADIUS_QUIC_REQUEST_DISCARDED;
 
-		stream->state = QUIC_STREAM_READY;
-		stream->recv_time = fr_time();
-		quic_stream_state_list_insert(&thread->ready, stream);
-		return 0;
+		stream->received = 0;
+		stream->state = QUIC_STREAM_READ_HEADER;
+		continue;
 
-	case QUIC_STREAM_READY:
-	case QUIC_STREAM_PROCESSING:
+	case QUIC_STREAM_READ_DONE:
 		fr_assert(0);
 		return 0;
 	}
@@ -878,7 +1119,24 @@ static void quic_process(proto_radius_quic_thread_t *thread)
 			continue;
 		}
 
+		/*
+		 *	Give OpenSSL any responses which it would not take before.  A stream may only free
+		 *	itself.
+		 */
+		for (stream = fr_dlist_head(&conn->writing); stream != NULL; stream = next_stream) {
+			next_stream = fr_dlist_next(&conn->writing, stream);
+
+			(void) quic_stream_flush(stream);
+		}
+
 		if (quic_streams_accept(conn) < 0) continue;
+
+		/*
+		 *	The client is not reading responses as fast as we send them.  So we don't read more
+		 *	requests from it until it does.  Flow control then stops the client from sending.  The
+		 *	partial request timeouts wait, too, as it's our choice not to read.
+		 */
+		if (conn->out_len > 0) continue;
 
 		/*
 		 *	Read requests from the streams which are still reading.  A stream may only free itself,
@@ -888,10 +1146,15 @@ static void quic_process(proto_radius_quic_thread_t *thread)
 			next_stream = fr_dlist_next(&conn->reading, stream);
 
 			/*
-			 *	A client which opens a stream and then sends the request slowly, or never
-			 *	finishes it, holds one of the max_streams slots.  So we time out the request.
+			 *	A client which sends a packet slowly, or never finishes it, holds one of the
+			 *	max_streams slots, and memory.  So we time out partial packets.  A stream which
+			 *	has carried requests may then sit idle, as the client may reuse it.  But a
+			 *	stream which has never carried anything is timed out.
 			 */
-			if (fr_time_gt(now, fr_time_add(stream->created, inst->request_timeout))) {
+			if (((stream->received > 0) &&
+			     fr_time_gt(now, fr_time_add(stream->packet_start, inst->request_timeout))) ||
+			    ((stream->received == 0) && (stream->num_read == 0) &&
+			     fr_time_gt(now, fr_time_add(stream->created, inst->request_timeout)))) {
 				RATE_LIMIT_GLOBAL(INFO, "proto_radius_quic - Request on stream %" PRIu64
 						  " of connection %s was not complete after request_timeout",
 						  stream->id, conn->name);
@@ -900,11 +1163,15 @@ static void quic_process(proto_radius_quic_thread_t *thread)
 				continue;
 			}
 
-			(void) quic_stream_read(stream);
+			(void) quic_stream_read(stream, now);
 			if (conn->state == QUIC_CONN_CLOSING) break;
 		}
 	}
 
+	/*
+	 *	Send any resets, FINs and closes from above now, instead of at the next timer.
+	 */
+	(void) SSL_handle_events(thread->state->listener);
 	fr_tls_log_clear();
 }
 
@@ -955,14 +1222,14 @@ static void quic_timer_reset(proto_radius_quic_thread_t *thread)
  */
 static inline CC_HINT(always_inline) void quic_current_sweep(proto_radius_quic_thread_t *thread)
 {
-	proto_radius_quic_stream_t *stream = thread->current;
+	proto_radius_quic_request_t *request = thread->current;
 
-	if (!stream) return;
+	if (!request) return;
 
 	thread->current = NULL;
-	if (stream->track) return;
+	if (request->track) return;
 
-	quic_stream_reset(stream, FR_RADIUS_QUIC_REQUEST_DISCARDED);
+	quic_request_discard(request, FR_RADIUS_QUIC_REQUEST_DISCARDED);
 }
 
 static ssize_t mod_read(fr_listen_instance_t *li, void **packet_ctx, fr_time_t *recv_time_p, uint8_t *buffer,
@@ -972,6 +1239,7 @@ static ssize_t mod_read(fr_listen_instance_t *li, void **packet_ctx, fr_time_t *
 									    proto_radius_quic_t);
 	proto_radius_quic_thread_t	*thread = talloc_get_type_abort(li->thread_instance, proto_radius_quic_thread_t);
 	fr_io_address_t			*address, **address_p;
+	proto_radius_quic_request_t	*request;
 	proto_radius_quic_stream_t	*stream;
 	proto_radius_quic_conn_t	*conn;
 	size_t				packet_len;
@@ -990,50 +1258,51 @@ static ssize_t mod_read(fr_listen_instance_t *li, void **packet_ctx, fr_time_t *
 		quic_timer_reset(thread);
 	}
 
-	while ((stream = fr_dlist_head(&thread->ready)) != NULL) {
+	while ((request = fr_dlist_head(&thread->ready)) != NULL) {
+		stream = request->stream;
 		conn = stream->conn;
-		packet_len = stream->packet_len;
+		packet_len = request->packet_len;
 
-		quic_stream_state_list_remove(stream);
+		fr_dlist_remove(&thread->ready, request);
+		request->state = QUIC_REQUEST_PROCESSING;
 
 		/*
 		 *	The network side gives us a buffer of max_packet_size.  But check anyway.
 		 */
 		if (packet_len > buffer_len) {
 			thread->stats.total_packets_dropped++;
-			quic_stream_reset(stream, FR_RADIUS_QUIC_REQUEST_DISCARDED);
+			quic_request_discard(request, FR_RADIUS_QUIC_REQUEST_DISCARDED);
 			continue;
 		}
 
 		/*
 		 *	An unknown code is discarded.  The connection stays up.
 		 */
-		code = stream->packet[0];
+		code = request->packet[0];
 		if ((code == 0) || (code >= FR_RADIUS_CODE_MAX)) {
 			proto_radius_log(li, FR_RADIUS_FAIL_UNKNOWN_PACKET_CODE, &conn->socket,
 					 "Received packet code %u", code);
 			thread->stats.total_unknown_types++;
-			quic_stream_reset(stream, FR_RADIUS_QUIC_REQUEST_DISCARDED);
+			quic_request_discard(request, FR_RADIUS_QUIC_REQUEST_DISCARDED);
 			continue;
 		}
 
 		/*
 		 *	A malformed packet closes the connection, as with RADIUS/TLS.
 		 */
-		if (!fr_radius_ok(stream->packet, &packet_len, inst->max_attributes, false, true, &reason)) {
+		if (!fr_radius_ok(request->packet, &packet_len, inst->max_attributes, false, true, &reason)) {
 			proto_radius_log(li, reason, &conn->socket, "Received invalid packet");
 			quic_conn_protocol_error(conn, "Malformed RADIUS packet");
 			continue;
 		}
 
-		memcpy(buffer, stream->packet, packet_len);
-		TALLOC_FREE(stream->packet);
+		memcpy(buffer, request->packet, packet_len);
+		TALLOC_FREE(request->packet);
 
 		address->socket = conn->socket;
-		*recv_time_p = stream->recv_time;
+		*recv_time_p = request->recv_time;
 
-		stream->state = QUIC_STREAM_PROCESSING;
-		thread->current = stream;
+		thread->current = request;
 		thread->stats.total_requests++;
 
 		DEBUG2("proto_radius_quic - Received %s Token %u length %zu stream %" PRIu64 " %s",
@@ -1052,7 +1321,10 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 	proto_radius_quic_thread_t	*thread = talloc_get_type_abort(li->thread_instance, proto_radius_quic_thread_t);
 	fr_io_track_t			*track = talloc_get_type_abort(packet_ctx, fr_io_track_t);
 	proto_radius_quic_track_t	*qt;
+	proto_radius_quic_request_t	*request;
 	proto_radius_quic_stream_t	*stream;
+	uint8_t const			*data = buffer + written;
+	size_t				data_len = buffer_len - written;
 	size_t				sent = 0;
 
 	if (!track->packet) return buffer_len;
@@ -1060,11 +1332,11 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 	qt = talloc_get_type_abort(UNCONST(uint8_t *, track->packet), proto_radius_quic_track_t);
 
 	/*
-	 *	The stream or the connection has gone away, so the response has nowhere to go.  We say that
-	 *	we wrote it, as an error here would close the listener.
+	 *	The request, the stream or the connection has gone away, so the response has nowhere to go.  We
+	 *	say that we wrote it, as an error here would close the listener.
 	 */
-	stream = qt->stream;
-	if (!stream) {
+	request = qt->request;
+	if (!request) {
 		DEBUG2("proto_radius_quic - Discarding response, as the stream has closed");
 		return buffer_len;
 	}
@@ -1072,25 +1344,61 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 	fr_assert(written < buffer_len);
 	fr_assert(buffer_len >= RADIUS_HEADER_LENGTH);
 
-	if (SSL_write_ex2(stream->ssl, buffer + written, buffer_len - written, SSL_WRITE_FLAG_CONCLUDE, &sent) != 1) {
-		fr_tls_log_clear();
-		DEBUG2("proto_radius_quic - Failed writing response on stream %" PRIu64 " of connection %s",
-		       stream->id, stream->conn->name);
-		quic_stream_reset(stream, FR_RADIUS_QUIC_INTERNAL_ERROR);
-		return buffer_len;
-	}
-
+	/*
+	 *	The request is answered.  The stream stays open until all of its requests are answered or
+	 *	discarded.
+	 */
+	stream = request->stream;
+	talloc_free(request);
+	if (stream->num_answered < UINT32_MAX) stream->num_answered++;
 	thread->stats.total_responses++;
 
 	/*
-	 *	A partial write.  The network side will call us again.
+	 *	Responses on a stream must not be interleaved.  So if OpenSSL would not take all of an earlier
+	 *	response, this one goes after it.  The master always gets a complete write, so that it never
+	 *	gives us part of a packet, and then a different packet.
 	 */
-	if ((written + sent) < buffer_len) return written + sent;
+	if (stream->out_len == 0) {
+		if (SSL_write_ex(stream->ssl, data, data_len, &sent) != 1) {
+			if (SSL_get_error(stream->ssl, 0) != SSL_ERROR_WANT_WRITE) {
+				fr_tls_log_clear();
+				DEBUG2("proto_radius_quic - Failed writing response on stream %" PRIu64
+				       " of connection %s", stream->id, stream->conn->name);
+				quic_stream_reset(stream, FR_RADIUS_QUIC_INTERNAL_ERROR);
+				return buffer_len;
+			}
+			fr_tls_log_clear();
+			sent = 0;
+		}
+		fr_assert(sent <= data_len);
+	}
+
+	if (sent < data_len) {
+		size_t left = data_len - sent;
+
+		if ((stream->conn->out_len + left) > QUIC_MAX_PENDING) {
+			RATE_LIMIT_GLOBAL(WARN, "proto_radius_quic - Closing connection %s - client is not reading "
+					  "responses", stream->conn->name);
+			quic_conn_close(stream->conn, FR_RADIUS_QUIC_EXCESSIVE_LOAD, "Client is not reading responses");
+			return buffer_len;
+		}
+
+		MEM(stream->out = talloc_realloc(stream, stream->out, uint8_t, stream->out_len + left));
+		memcpy(stream->out + stream->out_len, data + sent, left);
+		stream->out_len += left;
+		stream->conn->out_len += left;
+
+		if (!stream->writing) {
+			fr_dlist_insert_tail(&stream->conn->writing, stream);
+			stream->writing = true;
+		}
+	}
 
 	/*
-	 *	The stream is concluded.  Freeing it leaves OpenSSL to send the data and the FIN.
+	 *	Send the FIN if this was the last response.  Freeing the stream leaves OpenSSL to send the
+	 *	data and the FIN.
 	 */
-	talloc_free(stream);
+	(void) quic_stream_finish(stream);
 
 	(void) SSL_handle_events(thread->state->listener);
 	fr_tls_log_clear();
@@ -1104,45 +1412,49 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
  */
 static int _quic_track_free(proto_radius_quic_track_t *qt)
 {
-	proto_radius_quic_stream_t *stream = qt->stream;
+	proto_radius_quic_request_t *request = qt->request;
 
-	if (!stream) return 0;
+	if (!request) return 0;
 
-	stream->track = NULL;
-	qt->stream = NULL;
+	request->track = NULL;
+	qt->request = NULL;
 
-	quic_stream_reset(stream, FR_RADIUS_QUIC_REQUEST_DISCARDED);
+	quic_request_discard(request, FR_RADIUS_QUIC_REQUEST_DISCARDED);
 	return 0;
 }
 
 static void *mod_track_create(UNUSED void const *instance, void *thread_instance, UNUSED fr_client_t *client,
-			      fr_io_track_t *track, UNUSED uint8_t const *packet, UNUSED size_t packet_len)
+			      fr_io_track_t *track, uint8_t const *packet, size_t packet_len)
 {
 	proto_radius_quic_thread_t	*thread = talloc_get_type_abort(thread_instance, proto_radius_quic_thread_t);
-	proto_radius_quic_stream_t	*stream = thread->current;
+	proto_radius_quic_request_t	*request = thread->current;
 	proto_radius_quic_track_t	*qt;
 
 	/*
-	 *	There should always be a stream, as the master calls us right after mod_read().  If not,
+	 *	There should always be a request, as the master calls us right after mod_read().  If not,
 	 *	refuse the packet.
 	 */
-	if (!fr_cond_assert(stream != NULL)) return NULL;
-	if (!fr_cond_assert(stream->track == NULL)) return NULL;
+	if (!fr_cond_assert(request != NULL)) return NULL;
+	if (!fr_cond_assert(request->track == NULL)) return NULL;
+	if (!fr_cond_assert(packet_len >= RADIUS_HEADER_LENGTH)) return NULL;
 
 	MEM(qt = talloc_zero(track, proto_radius_quic_track_t));
-	qt->conn_number = stream->conn->number;
-	qt->stream_id = stream->id;
-	qt->stream = stream;
+	qt->conn_number = request->stream->conn->number;
+	qt->stream_id = request->stream->id;
+	qt->token = fr_nbo_to_uint32(packet + 4);
+	qt->request = request;
 	talloc_set_destructor(qt, _quic_track_free);
 
-	stream->track = qt;
+	request->track = qt;
 	thread->current = NULL;
 
 	return qt;
 }
 
-/** Every stream carries a different request
+/** Requests are different if they are on different streams, or have different Tokens
  *
+ * A client must not reuse a Token while its request is in progress.  If it does on one stream, the master
+ * sees a conflicting packet, and discards the response to the first one.
  */
 static int mod_track_compare(UNUSED void const *instance, UNUSED void *thread_instance, UNUSED fr_client_t *client,
 			     void const *one, void const *two)
@@ -1154,7 +1466,10 @@ static int mod_track_compare(UNUSED void const *instance, UNUSED void *thread_in
 	ret = CMP(a->conn_number, b->conn_number);
 	if (ret != 0) return ret;
 
-	return CMP(a->stream_id, b->stream_id);
+	ret = CMP(a->stream_id, b->stream_id);
+	if (ret != 0) return ret;
+
+	return CMP(a->token, b->token);
 }
 
 static int mod_connection_set(UNUSED fr_listen_instance_t *li, UNUSED fr_io_address_t *connection)
@@ -1255,7 +1570,7 @@ static int mod_open(fr_listen_instance_t *li)
 	thread->li = li;
 	thread->parent = talloc_parent(li);
 	fr_dlist_init(&thread->conns, proto_radius_quic_conn_t, entry);
-	fr_dlist_init(&thread->ready, proto_radius_quic_stream_t, state_entry);
+	fr_dlist_init(&thread->ready, proto_radius_quic_request_t, ready_entry);
 
 	MEM(state = talloc_zero(thread, proto_radius_quic_state_t));
 	state->thread = thread;
@@ -1407,6 +1722,9 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 	FR_INTEGER_BOUND_CHECK("max_streams", inst->max_streams, >=, 1);
 	FR_INTEGER_BOUND_CHECK("max_streams", inst->max_streams, <=, 65536);
 
+	FR_INTEGER_BOUND_CHECK("max_requests", inst->max_requests, >=, 1);
+	FR_INTEGER_BOUND_CHECK("max_requests", inst->max_requests, <=, 65536);
+
 	FR_TIME_DELTA_BOUND_CHECK("handshake_timeout", inst->handshake_timeout, >=, fr_time_delta_from_sec(1));
 	FR_TIME_DELTA_BOUND_CHECK("handshake_timeout", inst->handshake_timeout, <=, fr_time_delta_from_sec(60));
 
@@ -1471,7 +1789,7 @@ fr_app_io_t proto_radius_quic = {
 #ifdef WITH_TLS_QUIC
 	/*
 	 *	We track "duplicates" so that the master calls mod_track_create(), which links its tracking
-	 *	entry to the stream.  There are never any duplicates, as every stream is different.
+	 *	entry to the request.  There are never any exact duplicates, as every request is different.
 	 */
 	.track_duplicates	= true,
 
