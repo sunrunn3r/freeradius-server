@@ -44,7 +44,18 @@ typedef struct {
 	fr_radius_require_ma_t		require_message_authenticator;			//!< Require Message-Authenticator in all requests.
 	fr_radius_limit_proxy_state_t	limit_proxy_state;		//!< Limit Proxy-State to packets containing
 									///< Message-Authenticator.
+
+	bool				radius_1_1;			//!< The transport is always RADIUS/1.1.
 } proto_radius_t;
+
+/** What a transport tells proto_radius about itself, via fr_app_io_t.private
+ *
+ *  Transports which leave fr_app_io_t.private as NULL carry legacy RADIUS, with a shared secret.
+ */
+typedef struct {
+	bool				radius_1_1;			//!< Always RADIUS/1.1 (RFC 9765) over a secure
+									///< transport, e.g. RADIUS/QUIC.
+} proto_radius_transport_t;
 
 struct proto_radius_io_thread_s {
 	char const			*name;			//!< socket name

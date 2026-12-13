@@ -1,0 +1,122 @@
+#  -*- text -*-
+######################################################################
+#
+#  = RADIUS over QUIC (experimental)
+#
+#  This virtual server accepts RADIUS over QUIC, as described in
+#  draft-local-radext-radius-quic.  The protocol is experimental, and
+#  the port and ALPN identifier are not assigned by IANA.
+#
+#  Each request is carried on its own QUIC stream, in the RADIUS/1.1
+#  format of RFC 9765.  There is no shared secret, and no MD5.  The
+#  connection is protected by TLS 1.3.
+#
+#  QUIC support needs FreeRADIUS to be built with OpenSSL 4.0 or later.
+#
+#  Clients are checked twice:
+#
+#  * The TLS handshake requires a client certificate, which must chain
+#    to `ca_file` or `ca_path`.  The system CAs are never used.
+#
+#  * The source IP address of the connection must then match a
+#    `client` definition.  The client's `secret` is not used, but
+#    must still be set.
+#
+#  NOTE: OpenSSL does not let a QUIC server set its idle timeout, so
+#  idle connections are closed after OpenSSL's default of 30 seconds.
+#  Clients should send Status-Server to keep connections open.
+#
+#  NOTE: The certificate is not bound to the client definition.  Any
+#  certificate from the configured CA is accepted from any configured
+#  client address.  Use a dedicated CA for RADIUS/QUIC clients.
+#
+#  NOTE: Certificate revocation (CRL or OCSP) is not checked.
+#
+######################################################################
+
+server radius-quic {
+	namespace = radius
+
+	listen {
+		type = Access-Request
+		type = Accounting-Request
+		type = Status-Server
+
+		transport = quic
+
+		quic {
+			#
+			#  ipaddr:: The address to listen on.
+			#
+			ipaddr = *
+
+			#
+			#  port:: The UDP port.  The default is 2084, which
+			#  is only for testing.
+			#
+			port = 2084
+
+			#
+			#  max_packet_size:: The largest request which we
+			#  accept, up to 65535.  Larger requests are reset
+			#  with REQUEST_DISCARDED.
+			#
+#			max_packet_size = 4096
+
+			#
+			#  max_connections:: The most QUIC connections on
+			#  this listener.
+			#
+#			max_connections = 256
+
+			#
+			#  max_streams:: The most requests in progress on
+			#  one connection.  New streams over this limit are
+			#  reset with EXCESSIVE_LOAD.
+			#
+#			max_streams = 64
+
+			#
+			#  handshake_timeout:: Close connections which have
+			#  not finished the TLS handshake in this time.
+			#
+#			handshake_timeout = 10.0
+
+			#
+			#  request_timeout:: Reset streams which have not
+			#  delivered a complete request in this time.
+			#
+#			request_timeout = 5.0
+
+			tls {
+				chain ec {
+					certificate_file = ${certdir}/server.pem
+					private_key_file = ${certdir}/server.key
+				}
+
+				#
+				#  ca_file:: The CA which signs the client
+				#  certificates.  This is required.
+				#
+				ca_file = ${cadir}/ca.pem
+			}
+		}
+	}
+
+	client example {
+		ipaddr = 192.0.2.1
+		secret = not-used-with-quic
+	}
+
+	recv Access-Request {
+		ok
+	}
+
+	recv Accounting-Request {
+		ok
+	}
+
+	recv Status-Server {
+		ok
+	}
+}
