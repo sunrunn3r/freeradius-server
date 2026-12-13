@@ -779,6 +779,8 @@ static void fr_bio_quic_handshake(fr_bio_quic_t *my)
 	int ret;
 
 	fr_tls_log_clear();
+	(void) SSL_handle_events(my->conn);
+	fr_tls_log_clear();
 
 	ret = SSL_connect(my->conn);
 	if (ret == 1) {
@@ -1484,6 +1486,15 @@ fr_bio_quic_t *fr_bio_quic_client_alloc(TALLOC_CTX *ctx, fr_bio_t *next, SSL_CTX
 
 	if (!SSL_set_blocking_mode(my->conn, 0)) {
 		fr_tls_strerror_printf("Failed setting QUIC connection to non-blocking");
+		goto error;
+	}
+
+	/*
+	 *	OpenSSL runs only when we call SSL_handle_events(), in fr_bio_quic_process() and
+	 *	fr_bio_quic_handshake().  Otherwise every read and write on a stream would run it, too.
+	 */
+	if (!SSL_set_event_handling_mode(my->conn, SSL_VALUE_EVENT_HANDLING_MODE_EXPLICIT)) {
+		fr_tls_strerror_printf("Failed setting QUIC event handling mode");
 		goto error;
 	}
 

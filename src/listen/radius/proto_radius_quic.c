@@ -328,6 +328,7 @@ typedef struct proto_radius_quic_state_s {
 #define QUIC_MAX_PENDING	(1 << 20)
 
 static void quic_timer_reset(proto_radius_quic_thread_t *thread);
+static void quic_timer_now(proto_radius_quic_thread_t *thread);
 
 /** Free a request, and unlink it from everything which points to it
  *
@@ -756,8 +757,13 @@ static void quic_conns_accept(proto_radius_quic_thread_t *thread)
 
 		/*
 		 *	All streams are accepted with SSL_accept_stream().  There is no default stream.
+		 *
+		 *	OpenSSL runs only when we call SSL_handle_events().  Otherwise every SSL_read_ex(),
+		 *	SSL_write_ex() and SSL_accept_stream() would run it, too, which costs far more than
+		 *	the call itself.  The streams inherit this.
 		 */
 		if ((SSL_set_blocking_mode(ssl, 0) != 1) ||
+		    (SSL_set_event_handling_mode(ssl, SSL_VALUE_EVENT_HANDLING_MODE_EXPLICIT) != 1) ||
 		    !(SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER) &
 		      SSL_MODE_ENABLE_PARTIAL_WRITE) ||
 		    (SSL_set_default_stream_mode(ssl, SSL_DEFAULT_STREAM_MODE_NONE) != 1) ||
@@ -1215,6 +1221,18 @@ static void quic_timer_reset(proto_radius_quic_thread_t *thread)
 	}
 }
 
+/** Run quic_process() on the next pass through the event loop
+ *
+ */
+static void quic_timer_now(proto_radius_quic_thread_t *thread)
+{
+	if (!thread->el || !thread->state) return;
+
+	if (fr_timer_in(thread, thread->el->tl, &thread->ev, fr_time_delta_wrap(0), false, _quic_timer_fire, thread) < 0) {
+		ERROR("proto_radius_quic - Failed adding timer");
+	}
+}
+
 /** Free a stream which mod_read() returned, but which the master did not take
  *
  * The master drops packets for many reasons, e.g. the packet type is not allowed.  It then does not call
@@ -1359,7 +1377,13 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 	 *	gives us part of a packet, and then a different packet.
 	 */
 	if (stream->out_len == 0) {
-		if (SSL_write_ex(stream->ssl, data, data_len, &sent) != 1) {
+		/*
+		 *	When this is the last response, the FIN goes with it, in the same packet.  OpenSSL only
+		 *	sends the FIN if it takes all of the data.
+		 */
+		bool last = (stream->state == QUIC_STREAM_READ_DONE) && (fr_dlist_num_elements(&stream->requests) == 0);
+
+		if (SSL_write_ex2(stream->ssl, data, data_len, last ? SSL_WRITE_FLAG_CONCLUDE : 0, &sent) != 1) {
 			if (SSL_get_error(stream->ssl, 0) != SSL_ERROR_WANT_WRITE) {
 				fr_tls_log_clear();
 				DEBUG2("proto_radius_quic - Failed writing response on stream %" PRIu64
@@ -1371,6 +1395,15 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 			sent = 0;
 		}
 		fr_assert(sent <= data_len);
+
+		/*
+		 *	The stream is finished.  Freeing it leaves OpenSSL to send the data and the FIN.
+		 */
+		if (last && (sent == data_len)) {
+			talloc_free(stream);
+			quic_timer_now(thread);
+			return buffer_len;
+		}
 	}
 
 	if (sent < data_len) {
@@ -1400,9 +1433,11 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 	 */
 	(void) quic_stream_finish(stream);
 
-	(void) SSL_handle_events(thread->state->listener);
-	fr_tls_log_clear();
-	quic_timer_reset(thread);
+	/*
+	 *	Send from the timer, on the next pass through the event loop.  The responses which the master
+	 *	writes before then go out together, in fewer datagrams, and with one run of OpenSSL.
+	 */
+	quic_timer_now(thread);
 
 	return buffer_len;
 }
