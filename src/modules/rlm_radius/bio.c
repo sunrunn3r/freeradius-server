@@ -95,6 +95,9 @@ typedef struct bio_handle_s {
 #ifdef WITH_TLS
 		fr_bio_tls_t		*tls;		//!< TLS BIO.
 #endif
+#ifdef WITH_TLS_QUIC
+		fr_bio_quic_t		*quic;		//!< QUIC BIO.
+#endif
 	} bio;
 
 	connection_t		*conn;
@@ -1089,6 +1092,170 @@ static int conn_tls_alloc(bio_handle_t *h)
 }
 #endif
 
+#ifdef WITH_TLS_QUIC
+/** The QUIC handshake has finished
+ *
+ *  RADIUS/QUIC is always RADIUS/1.1, so the tracking table uses Tokens.
+ */
+static void bio_quic_connected(fr_bio_t *bio)
+{
+	bio_handle_t		*h = bio->uctx;
+
+	h->radius_1_1 = true;
+	h->ctx.radius_ctx.radius_1_1 = true;
+	h->ctx.radius_ctx.secure_transport = true;
+	MEM(h->tt = radius_track_alloc(h, true));
+
+	/*
+	 *	If we're doing status checks, then we want at least one positive response before signalling
+	 *	that the connection is open.
+	 */
+	if (h->ctx.inst->status_check) {
+		DEBUG("%s - QUIC handshake finished - %s", h->ctx.module_name, h->ctx.fd_info->name);
+
+		status_check_alloc(h);
+
+		if (fr_event_fd_insert(h, NULL, h->conn->el, h->fd, NULL,
+				       conn_init_writable, conn_init_error, h->conn) < 0) {
+			PERROR("%s - Failed inserting FD event", h->ctx.module_name);
+			connection_signal_reconnect(h->conn, CONNECTION_FAILED);
+		}
+		return;
+	}
+
+	DEBUG("%s - QUIC connection open - %s", h->ctx.module_name, h->ctx.fd_info->name);
+
+	connection_signal_connected(h->conn);
+}
+
+/** The QUIC handshake failed, or the connection was closed
+ *
+ *  The QUIC bio calls this function from its own events, never from inside of a read or a write, so we can
+ *  signal the connection directly.
+ */
+static void bio_quic_failed(fr_bio_t *bio)
+{
+	bio_handle_t		*h = bio->uctx;
+
+	ERROR("%s - QUIC connection failed - %s - %s", h->ctx.module_name, h->ctx.fd_info->name,
+	      fr_bio_quic_failure(h->bio.quic));
+
+	connection_signal_reconnect(h->conn, CONNECTION_FAILED);
+}
+
+/** Responses are waiting in the QUIC bio
+ *
+ *  The QUIC bio read them from the socket in its own event, so the read event of the socket won't fire for
+ *  them.  Read them now.
+ */
+static int bio_quic_read_resume(fr_bio_t *bio)
+{
+	bio_handle_t		*h = bio->uctx;
+
+	switch (h->conn->state) {
+	case CONNECTION_STATE_CONNECTING:
+		if (h->status_checking) conn_init_readable(h->conn->el, h->fd, 0, h->conn);
+		break;
+
+	case CONNECTION_STATE_CONNECTED:
+		if (h->tconn) trunk_connection_signal_readable(h->tconn);
+		break;
+
+	default:
+		break;
+	}
+
+	return 1;
+}
+
+/** The server reset the stream of a request, so it will not answer
+ *
+ *  Over RADIUS/QUIC, the server tells us at once that it will not answer, so we fail the request without
+ *  waiting for the timeout.  The server is alive, so this is not a reason to mark the connection zombie.
+ */
+static void bio_quic_stream_reset(fr_bio_t *bio, uint8_t const *match, uint64_t error_code)
+{
+	bio_handle_t		*h = bio->uctx;
+	radius_track_entry_t	*rr;
+	trunk_request_t		*treq;
+	bio_request_t		*u;
+	request_t		*request;
+
+	if (!h->tt) return;
+
+	rr = radius_track_entry_find(h->tt, 0, match);
+	if (!rr) return;
+
+	treq = talloc_get_type_abort(rr->uctx, trunk_request_t);
+	if (treq->state != TRUNK_REQUEST_STATE_SENT) return;
+
+	u = talloc_get_type_abort(treq->preq, bio_request_t);
+
+	/*
+	 *	Status checks have their own timers, which decide when the connection is dead.
+	 */
+	if (u->status_check) return;
+
+	request = treq->request;
+
+	switch (error_code) {
+	case FR_RADIUS_QUIC_REQUEST_DISCARDED:
+		REDEBUG("Home server discarded the request");
+		break;
+
+	case FR_RADIUS_QUIC_EXCESSIVE_LOAD:
+		REDEBUG("Home server is overloaded, and refused the request");
+		break;
+
+	default:
+		REDEBUG("Home server reset the request with error code %" PRIu64, error_code);
+		break;
+	}
+
+	u->rcode = RLM_MODULE_FAIL;
+	trunk_request_signal_fail(treq);
+}
+
+/** Allocate the QUIC bio
+ *
+ * @param[in] h		the connection handle.  The fd bio MUST be allocated, and connected.
+ * @return
+ *	- 0 on success.
+ *	- -1 on failure.
+ */
+static int conn_quic_alloc(bio_handle_t *h)
+{
+	rlm_radius_t const	*inst = h->ctx.inst;
+
+	h->bio.quic = fr_bio_quic_client_alloc(h, h->bio.fd, h->ctx.ssl_ctx, h->ctx.el,
+					       &(fr_bio_quic_config_t) {
+						       .server_name = inst->quic_server_name,
+						       .alpn = (uint8_t const *) FR_RADIUS_QUIC_ALPN,
+						       .alpn_len = FR_RADIUS_QUIC_ALPN_LEN,
+						       .max_message_size = inst->max_packet_size,
+						       .match_offset = 4,	/* the RADIUS/1.1 Token */
+						       .match_len = 4,
+						       .idle_timeout = inst->quic_idle_timeout,
+						       .error_protocol = FR_RADIUS_QUIC_PROTOCOL_ERROR,
+						       .error_cancelled = FR_RADIUS_QUIC_REQUEST_CANCELLED,
+						       .error_stream_refused = FR_RADIUS_QUIC_STREAM_REFUSED,
+						       .stream_reset = bio_quic_stream_reset,
+					       });
+	if (!h->bio.quic) return -1;
+
+	((fr_bio_t *) h->bio.quic)->uctx = h;
+	fr_bio_cb_set((fr_bio_t *) h->bio.quic, &(fr_bio_cb_funcs_t) {
+			.connected = bio_quic_connected,
+			.failed = bio_quic_failed,
+			.read_resume = bio_quic_read_resume,
+			.write_blocked = bio_write_blocked,
+			.write_resume = bio_write_resume,
+		      });
+
+	return 0;
+}
+#endif
+
 /** Free a connection handle, closing associated resources
  *
  */
@@ -1099,6 +1266,17 @@ static int _bio_handle_free(bio_handle_t *h)
 	fr_assert(h->fd >= 0);
 
 	if (h->status_u) FR_TIMER_DELETE_RETURN(&h->status_u->ev);
+
+#ifdef WITH_TLS_QUIC
+	/*
+	 *	Freeing the QUIC bio sends CONNECTION_CLOSE, and closes its own copy of the socket.  The QUIC bio
+	 *	has to be freed before the memory bio which points to it.
+	 */
+	if (h->bio.quic) {
+		fr_bio_cb_set((fr_bio_t *) h->bio.quic, NULL);
+		TALLOC_FREE(h->bio.quic);
+	}
+#endif
 
 #ifdef WITH_TLS
 	/*
@@ -1216,6 +1394,20 @@ static fr_bio_verify_action_t rlm_radius_verify(UNUSED fr_bio_t *bio, void *veri
 	uint8_t const	*hdr = data;
 	size_t		want;
 
+#ifdef WITH_TLS_QUIC
+	/*
+	 *	The QUIC bio returns everything which the server sent on one stream.  That MUST be exactly one
+	 *	packet.  Anything else is a protocol error, which closes the connection.
+	 */
+	if (h->bio.quic &&
+	    ((in_buffer < RADIUS_HEADER_LENGTH) || (fr_nbo_to_uint16(hdr + 2) != in_buffer))) {
+		ERROR("%s - Connection %s received a response whose length does not match its stream",
+		      h->ctx.module_name, h->ctx.fd_info->name);
+		fr_bio_quic_close(h->bio.quic, FR_RADIUS_QUIC_PROTOCOL_ERROR, NULL);
+		return FR_BIO_VERIFY_ERROR_CLOSE;
+	}
+#endif
+
 	if (in_buffer < 20) {
 		*size = RADIUS_HEADER_LENGTH;
 		return FR_BIO_VERIFY_WANT_MORE;
@@ -1241,7 +1433,7 @@ static fr_bio_verify_action_t rlm_radius_verify(UNUSED fr_bio_t *bio, void *veri
 #ifndef WITH_TLS
 #define REQUIRE_MA(_h) (((_h)->ctx.inst->require_message_authenticator == FR_RADIUS_REQUIRE_MA_YES) || *(_h)->ctx.inst->received_message_authenticator)
 #else
-#define REQUIRE_MA(_h) (!(_h)->bio.tls && (((_h)->ctx.inst->require_message_authenticator == FR_RADIUS_REQUIRE_MA_YES) || *(_h)->ctx.inst->received_message_authenticator))
+#define REQUIRE_MA(_h) (!(_h)->bio.tls && !(_h)->ctx.inst->quic && (((_h)->ctx.inst->require_message_authenticator == FR_RADIUS_REQUIRE_MA_YES) || *(_h)->ctx.inst->received_message_authenticator))
 #endif
 	/*
 	 *	See if we need to discard the packet.
@@ -1261,6 +1453,13 @@ static fr_bio_verify_action_t rlm_radius_verify(UNUSED fr_bio_t *bio, void *veri
 				ERROR("We previously received a packet from this client which included a Message-Authenticator attribute");
 			}
 		}
+
+#ifdef WITH_TLS_QUIC
+		if (h->bio.quic) {
+			fr_bio_quic_close(h->bio.quic, FR_RADIUS_QUIC_PROTOCOL_ERROR, NULL);
+			return FR_BIO_VERIFY_ERROR_CLOSE;
+		}
+#endif
 
 		if (h->ctx.fd_config.socket_type == SOCK_DGRAM) return FR_BIO_VERIFY_DISCARD;
 
@@ -1397,6 +1596,20 @@ static connection_state_t conn_init(void **h_out, connection_t *conn, void *uctx
 	 */
 	next = h->bio.fd;
 
+#ifdef WITH_TLS_QUIC
+	/*
+	 *	For QUIC, the path goes mem -> QUIC.  The QUIC bio does its own network IO on the socket, and
+	 *	returns one response per stream.
+	 */
+	if (h->ctx.inst->quic) {
+		if (conn_quic_alloc(h) < 0) {
+			PERROR("%s - Failed allocating the QUIC bio", h->ctx.module_name);
+			goto fail;
+		}
+
+		next = (fr_bio_t *) h->bio.quic;
+	} else
+#endif
 #ifdef WITH_TLS
 	/*
 	 *	For TLS, the path goes mem -> TLS -> FD.  The memory BIO sees the decrypted application data,
@@ -1452,6 +1665,24 @@ static connection_state_t conn_init(void **h_out, connection_t *conn, void *uctx
 			 */
 			.write_blocked = (h->ctx.fd_config.socket_type == SOCK_STREAM) ? bio_write_blocked : NULL,
 		      });
+
+#ifdef WITH_TLS_QUIC
+	/*
+	 *	bio_quic_connected() is called when the handshake has finished.
+	 */
+	if (h->bio.quic) {
+		if (fr_bio_quic_connect(h->bio.quic) < 0) {
+			PERROR("%s - Failed starting the QUIC connection", h->ctx.module_name);
+			goto fail;
+		}
+
+		*h_out = h;
+
+		if (to_save) *to_save = conn;
+
+		return CONNECTION_STATE_CONNECTING;
+	}
+#endif
 
 #ifdef WITH_TLS
 	/*
@@ -1799,7 +2030,7 @@ static void thread_conn_notify(trunk_connection_t *tconn, connection_t *conn,
 	/*
 	 *	A blocked connection has data which has to reach the fd before the trunk code writes packets.
 	 */
-	if (h->write_blocked) write_fn = conn_writable_flush;
+	if (h->write_blocked && !h->ctx.inst->quic) write_fn = conn_writable_flush;
 
 	/*
 	 *	Over-ride read for replication.
@@ -1920,7 +2151,7 @@ static fr_radius_decode_fail_t decode(TALLOC_CTX *ctx, fr_pair_list_t *reply, ui
 	 */
 	if ((u->code == FR_RADIUS_CODE_ACCESS_REQUEST) &&
 #ifdef WITH_TLS
-	    !h->bio.tls &&
+	    !h->bio.tls && !inst->quic &&
 #endif
 
 	    (inst->require_message_authenticator == FR_RADIUS_REQUIRE_MA_AUTO) &&
@@ -2061,7 +2292,7 @@ static void zombie_timeout(UNUSED fr_timer_list_t *tl, fr_time_t now, void *uctx
 	 *	first connection is open.  So for stream sockets, we only requeue pending packets.
 	 */
 	(void) trunk_connection_requests_requeue(tconn,
-						 (h->ctx.fd_config.socket_type == SOCK_STREAM) ?
+						 ((h->ctx.fd_config.socket_type == SOCK_STREAM) || h->ctx.inst->quic) ?
 						 TRUNK_REQUEST_STATE_PENDING : TRUNK_REQUEST_STATE_ALL, 0, false);
 
 	if (!h->ctx.dynamic) {
@@ -2316,6 +2547,14 @@ static void mod_dup(request_t *request, bio_request_t *u)
 
 	if (h->ctx.fd_config.socket_type != SOCK_DGRAM) {
 		RDEBUG("Using stream sockets - suppressing retransmission");
+		return;
+	}
+
+	/*
+	 *	QUIC delivers the request reliably, so we never retransmit it on the same connection.
+	 */
+	if (h->ctx.inst->quic) {
+		RDEBUG("Using QUIC - suppressing retransmission");
 		return;
 	}
 
@@ -2745,9 +2984,9 @@ do_write:
 	}
 
 	/*
-	 *	We don't retransmit over TCP.
+	 *	We don't retransmit over TCP or QUIC.
 	 */
-	if (h->ctx.fd_config.socket_type != SOCK_DGRAM) return;
+	if ((h->ctx.fd_config.socket_type != SOCK_DGRAM) || inst->quic) return;
 
 	/*
 	 *	If we only send one datagram packet, then don't bother saving it.
@@ -3307,6 +3546,19 @@ static void request_conn_release(connection_t *conn, void *preq_to_reset, UNUSED
 	bio_handle_t		*h = talloc_get_type_abort(conn->h, bio_handle_t);
 
 	FR_TIMER_DISARM(u->ev);
+
+#ifdef WITH_TLS_QUIC
+	/*
+	 *	If the request is still waiting for a response, tell the server that we no longer want it.
+	 */
+	if (h->bio.quic && u->rr) {
+		uint8_t token[4];
+
+		fr_nbo_from_uint32(token, u->token);
+		fr_bio_quic_cancel(h->bio.quic, token);
+	}
+#endif
+
 	bio_request_reset(u);
 
 	if (h->ctx.inst->mode == RLM_RADIUS_MODE_REPLICATE) return;
@@ -3643,6 +3895,11 @@ static int mod_thread_instantiate(module_thread_inst_ctx_t const *mctx)
 	 *	SSL_CTX cannot be shared across threads, so each worker thread allocates its own.
 	 */
 	if (inst->tls_conf) {
+#ifdef WITH_TLS_QUIC
+		if (inst->quic) {
+			thread->ctx.ssl_ctx = fr_tls_ctx_alloc_quic(inst->tls_conf, true);
+		} else
+#endif
 		thread->ctx.ssl_ctx = fr_tls_ctx_alloc(inst->tls_conf, true);
 		if (!thread->ctx.ssl_ctx) {
 			PERROR("%s - failed allocating TLS context", inst->name);
@@ -3679,7 +3936,10 @@ static int mod_thread_instantiate(module_thread_inst_ctx_t const *mctx)
 		 *	For now, work around it.
 		 */
 #ifdef WITH_TLS
-		if (thread->ctx.ssl_ctx && !unlang_interpret_get_thread_default()) delay_start = true;
+		/*
+		 *	QUIC does not run the handshake in a request, so it does not need an interpreter.
+		 */
+		if (thread->ctx.ssl_ctx && !inst->quic && !unlang_interpret_get_thread_default()) delay_start = true;
 #endif
 
 		thread->ctx.trunk = trunk_alloc(thread, mctx->el, &io_funcs,
