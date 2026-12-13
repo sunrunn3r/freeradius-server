@@ -1276,8 +1276,12 @@ static int _bio_handle_free(bio_handle_t *h)
 	/*
 	 *	Freeing the QUIC bio sends CONNECTION_CLOSE, and closes its own copy of the socket.  The QUIC bio
 	 *	has to be freed before the memory bio which points to it.
+	 *
+	 *	Freeing it also shuts down the rest of the chain, which closes h->fd.  So the events on h->fd
+	 *	have to be deleted first, as the kernel may refuse to delete events for an fd which is closed.
 	 */
 	if (h->bio.quic) {
+		(void) fr_event_fd_delete(h->conn->el, h->fd, FR_EVENT_FILTER_IO);
 		fr_bio_cb_set((fr_bio_t *) h->bio.quic, NULL);
 		TALLOC_FREE(h->bio.quic);
 	}
