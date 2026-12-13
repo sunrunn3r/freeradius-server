@@ -511,7 +511,7 @@ static int quic_conn_authorize(proto_radius_quic_conn_t *conn)
 
 	SSL_get0_alpn_selected(conn->ssl, &alpn, &alpn_len);
 	if ((alpn_len != (FR_RADIUS_QUIC_ALPN_LEN - 1)) ||
-	    (memcmp(alpn, FR_RADIUS_QUIC_ALPN + 1, alpn_len) != 0)) {
+	    (memcmp(alpn, &FR_RADIUS_QUIC_ALPN[1], alpn_len) != 0)) {
 		quic_conn_close(conn, FR_RADIUS_QUIC_PROTOCOL_ERROR, "ALPN was not negotiated");
 		return -1;
 	}

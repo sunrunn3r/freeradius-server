@@ -1082,9 +1082,17 @@ fr_bio_quic_t *fr_bio_quic_client_alloc(TALLOC_CTX *ctx, fr_bio_t *next, SSL_CTX
 		X509_VERIFY_PARAM *param = SSL_get0_param(my->conn);
 
 		if (my->cfg.server_name) {
+			char *sni;
+
+			/*
+			 *	SSL_set_tlsext_host_name() is a macro which casts the name to (void *).
+			 *	OpenSSL copies it, so dropping const here is safe.
+			 */
+			memcpy(&sni, &my->cfg.server_name, sizeof(sni));
+
 			X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
 
-			if (!SSL_set_tlsext_host_name(my->conn, my->cfg.server_name) ||
+			if (!SSL_set_tlsext_host_name(my->conn, sni) ||
 			    !X509_VERIFY_PARAM_set1_host(param, my->cfg.server_name, 0)) {
 				fr_tls_strerror_printf("Failed setting QUIC server name");
 				goto error;
