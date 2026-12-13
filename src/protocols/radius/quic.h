@@ -52,6 +52,30 @@ RCSIDH(radius_quic_h, "$Id$")
  */
 #define FR_RADIUS_QUIC_MAX_OUTSTANDING	(256)
 
+#ifdef WITH_TLS_QUIC
+#include <openssl/crypto.h>
+
+/** Whether the OpenSSL which we run with keeps every finished QUIC stream until its connection closes
+ *
+ *  OpenSSL 4.0.0 to 4.0.3 and 4.1.0 only free a stream whose receive side has finished if they have sent
+ *  STOP_SENDING for it, which they never do when the peer sent everything.  So a long-lived connection
+ *  uses more memory, and more CPU, with every request.  OpenSSL 4.0.4 and 4.1.1 fix this.
+ *
+ * @return the version string if it is affected, otherwise NULL.
+ */
+static inline char const *fr_radius_quic_openssl_leaks_streams(void)
+{
+	unsigned long v = OpenSSL_version_num();
+
+	if (((v >= 0x40000000UL) && (v < 0x40000040UL)) ||	/* 4.0.0 - 4.0.3 */
+	    ((v >= 0x40100000UL) && (v < 0x40100010UL))) {	/* 4.1.0 */
+		return OpenSSL_version(OPENSSL_VERSION);
+	}
+
+	return NULL;
+}
+#endif
+
 /** QUIC application error codes for RADIUS/QUIC
  *
  * These are sent in RESET_STREAM, STOP_SENDING and CONNECTION_CLOSE frames.

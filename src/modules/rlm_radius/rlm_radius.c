@@ -814,6 +814,16 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 		cf_log_err(conf, "RADIUS/QUIC requires OpenSSL 4.0 or later");
 		return -1;
 #else
+		{
+			char const *version = fr_radius_quic_openssl_leaks_streams();
+
+			if (version) {
+				cf_log_warn(conf, "%s keeps every finished QUIC stream until its connection closes, "
+					    "so memory use grows with each request.  Use OpenSSL 4.0.4, 4.1.1 or "
+					    "later", version);
+			}
+		}
+
 		if ((inst->mode != RLM_RADIUS_MODE_PROXY) && (inst->mode != RLM_RADIUS_MODE_CLIENT)) {
 			cf_log_err(conf, "The 'quic' section can only be used with 'mode = proxy' or 'mode = client'");
 			return -1;

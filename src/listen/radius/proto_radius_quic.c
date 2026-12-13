@@ -58,13 +58,13 @@
 #include <freeradius-devel/util/dlist.h>
 #include <freeradius-devel/util/nbo.h>
 #include <freeradius-devel/radius/radius.h>
-#include <freeradius-devel/radius/quic.h>
 #include <freeradius-devel/io/application.h>
 #include <freeradius-devel/io/listen.h>
 #include <freeradius-devel/io/network.h>
 #include <freeradius-devel/io/schedule.h>
 #include <freeradius-devel/tls/base.h>
 #include <freeradius-devel/tls/log.h>
+#include <freeradius-devel/radius/quic.h>
 
 #include "proto_radius.h"
 
@@ -1767,6 +1767,15 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 	cf_log_err(conf, "RADIUS over QUIC requires OpenSSL 4.0 or later, built with QUIC support");
 	return -1;
 #else
+	{
+		char const *version = fr_radius_quic_openssl_leaks_streams();
+
+		if (version) {
+			cf_log_warn(conf, "%s keeps every finished QUIC stream until its connection closes, so "
+				    "memory use grows with each request.  Use OpenSSL 4.0.4, 4.1.1 or later", version);
+		}
+	}
+
 	if (inst->ipaddr.af == AF_UNSPEC) {
 		cf_log_err(conf, "No 'ipaddr' was specified in the 'quic' section");
 		return -1;
