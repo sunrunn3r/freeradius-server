@@ -73,5 +73,7 @@ What was checked by hand:
 (8 by default) and answers every request after a delay.  Point the
 `radius_quic` module at port 2085 to see the effect of `multiplex`: with
 `no`, requests wait for stream credit, and with `auto` or `yes` they share a
-stream.  With 100 parallel requests and a 1 second delay, `no` took 5.0s and
-`auto` 2.1s.
+stream.  The effect shows best with one connection, so set
+`num_workers = 1` in the front (each worker opens its own connection).  With
+100 parallel requests, 8 streams and a 1 second delay, `no` took 14.2s and
+`auto` 2.2s.
