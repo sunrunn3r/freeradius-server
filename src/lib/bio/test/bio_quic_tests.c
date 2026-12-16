@@ -25,7 +25,9 @@
  * The certificates are made when the test runs, see tls_test_certs.h.
  *
  * Messages are at least 8 bytes long.  The first 4 bytes identify the
- * request, and the bio checks that a response echoes them.
+ * request, and the bio checks that a response echoes them.  On a
+ * multi-request stream, the next 2 bytes are the length of the message, and
+ * the server answers each message as soon as it has all of it.
  *
  * @file src/lib/bio/test/bio_quic_tests.c
  *
@@ -51,6 +53,8 @@
 
 #define TEST_MAX_MESSAGE	(1024)
 #define TEST_MATCH_LEN		(4)
+#define TEST_LENGTH_OFFSET	(4)
+#define TEST_MIN_FRAMED		(8)
 
 #define ERROR_PROTOCOL		(0x02)
 #define ERROR_DISCARDED		(0x03)
@@ -70,7 +74,9 @@ typedef enum {
 	SRV_HOLD,			//!< Don't accept streams at all, so that the client runs out of them.
 	SRV_PUSH_BIDI,			//!< Echo, and also open a bidirectional stream to the client.
 	SRV_PUSH_UNI,			//!< Echo, and also open a unidirectional stream to the client.
-	SRV_CLOSE			//!< Close the connection when a request arrives.
+	SRV_CLOSE,			//!< Close the connection when a request arrives.
+	SRV_REVERSE,			//!< Framed only: answer each `batch` messages in reverse order.
+	SRV_FIN				//!< Framed only: echo, and end the stream after the first message.
 } srv_mode_t;
 
 typedef struct srv_stream_s srv_stream_t;
@@ -82,6 +88,7 @@ struct srv_stream_s {
 	size_t		used;
 	bool		answered;
 	bool		pushed;			//!< We opened it.
+	bool		fin;			//!< We ended our side of the stream.
 };
 
 /** The test server
@@ -102,6 +109,10 @@ typedef struct {
 	size_t		alpn_len;
 
 	unsigned int	requests;		//!< Complete requests seen.
+	unsigned int	accepted;		//!< Streams accepted.
+	bool		framed;			//!< Streams carry messages framed by their length, and may
+						///< carry many.
+	unsigned int	batch;			//!< For SRV_REVERSE.
 	bool		pushed;
 	uint64_t	push_reset_code;	//!< Which the client reset our bidirectional stream with.
 	bool		push_reset;
@@ -141,6 +152,7 @@ typedef struct {
 	ssize_t			reads[8];	//!< What each read in read_resume returned.
 	unsigned int		num_reads;
 	unsigned int		responses;
+	uint8_t			seen[256];	//!< How many responses each request ID got.
 	uint8_t			last[TEST_MAX_MESSAGE];
 	size_t			last_len;
 } test_t;
@@ -292,6 +304,8 @@ static void srv_answer(test_server_t *srv, srv_stream_t *st)
 
 	case SRV_SILENT:
 	case SRV_HOLD:
+	case SRV_REVERSE:
+	case SRV_FIN:
 		break;
 
 	case SRV_CLOSE:
@@ -302,11 +316,140 @@ static void srv_answer(test_server_t *srv, srv_stream_t *st)
 	}
 }
 
+static size_t framed_length(uint8_t const *data)
+{
+	return (data[TEST_LENGTH_OFFSET] << 8) | data[TEST_LENGTH_OFFSET + 1];
+}
+
+/** Answer one message on a stream which carries messages framed by their length
+ *
+ */
+static void srv_framed_answer(test_server_t *srv, srv_stream_t *st, uint8_t *msg, size_t len)
+{
+	size_t	written;
+	uint8_t	big[TEST_MAX_MESSAGE + 1];
+
+	srv->requests++;
+
+	switch (srv->mode) {
+	case SRV_ECHO:
+		(void) SSL_write_ex(st->ssl, msg, len, &written);
+		break;
+
+	case SRV_FIN:
+		(void) SSL_write_ex2(st->ssl, msg, len, SSL_WRITE_FLAG_CONCLUDE, &written);
+		st->fin = true;
+		break;
+
+	case SRV_RESET:
+		(void) SSL_stream_reset(st->ssl, &(SSL_STREAM_RESET_ARGS){ .quic_error_code = ERROR_DISCARDED },
+					sizeof(SSL_STREAM_RESET_ARGS));
+		st->answered = true;
+		break;
+
+	case SRV_OVERSIZE:
+		/*
+		 *	Only the first answer is too large, so that the client can show that it skips it.
+		 */
+		if (srv->requests == 1) {
+			memset(big, 0, sizeof(big));
+			memcpy(big, msg, len);
+			big[TEST_LENGTH_OFFSET] = sizeof(big) >> 8;
+			big[TEST_LENGTH_OFFSET + 1] = sizeof(big) & 0xff;
+			(void) SSL_write_ex(st->ssl, big, sizeof(big), &written);
+			break;
+		}
+		(void) SSL_write_ex(st->ssl, msg, len, &written);
+		break;
+
+	case SRV_MISMATCH:
+		msg[0] ^= 0xff;
+		(void) SSL_write_ex(st->ssl, msg, len, &written);
+		break;
+
+	case SRV_SHORT:
+		msg[TEST_LENGTH_OFFSET] = 0;
+		msg[TEST_LENGTH_OFFSET + 1] = 2;
+		(void) SSL_write_ex(st->ssl, msg, len, &written);
+		break;
+
+	default:
+		break;
+	}
+}
+
+/** Answer the complete messages on a framed stream
+ *
+ */
+static void srv_framed_process(test_server_t *srv, srv_stream_t *st)
+{
+	size_t	offset = 0, len, num = 0, i;
+	size_t	offsets[16];
+
+	while (!st->answered && !st->fin && ((st->used - offset) >= TEST_MIN_FRAMED)) {
+		len = framed_length(st->data + offset);
+		if ((len < TEST_MIN_FRAMED) || ((st->used - offset) < len)) break;
+
+		if (srv->mode != SRV_REVERSE) {
+			srv_framed_answer(srv, st, st->data + offset, len);
+		} else if (num < NUM_ELEMENTS(offsets)) {
+			offsets[num++] = offset;
+		}
+		offset += len;
+	}
+
+	/*
+	 *	Answer a batch in reverse order, once we have all of it.
+	 */
+	if (srv->mode == SRV_REVERSE) {
+		size_t written;
+
+		if (num < srv->batch) return;
+
+		for (i = num; i > 0; i--) {
+			len = framed_length(st->data + offsets[i - 1]);
+			srv->requests++;
+			(void) SSL_write_ex(st->ssl, st->data + offsets[i - 1], len, &written);
+		}
+	}
+
+	memmove(st->data, st->data + offset, st->used - offset);
+	st->used -= offset;
+}
+
 /** Read what has arrived on one stream
  *
  */
 static void srv_stream_read(test_server_t *srv, srv_stream_t *st)
 {
+	if (srv->framed && !st->pushed) {
+		while (!st->answered) {
+			size_t	got = 0;
+			int	ret;
+
+			ret = SSL_read_ex(st->ssl, st->data + st->used, sizeof(st->data) - st->used, &got);
+			if (ret) {
+				st->used += got;
+				srv_framed_process(srv, st);
+				if (st->used == sizeof(st->data)) {
+					srv_stream_free(srv, st);
+					return;
+				}
+				continue;
+			}
+
+			/*
+			 *	The client has finished.  So do we.
+			 */
+			if (SSL_get_error(st->ssl, ret) == SSL_ERROR_ZERO_RETURN) {
+				if (!st->fin) (void) SSL_stream_conclude(st->ssl, 0);
+				st->answered = true;
+			}
+			return;
+		}
+		return;
+	}
+
 	while (!st->answered) {
 		size_t	got = 0;
 		int	ret;
@@ -375,6 +518,7 @@ static void srv_process(test_server_t *srv)
 			MEM(st = talloc_zero(NULL, srv_stream_t));
 			st->ssl = ssl;
 			fr_dlist_insert_tail(&srv->streams, st);
+			srv->accepted++;
 		}
 	}
 
@@ -466,6 +610,9 @@ static int cb_read_resume(fr_bio_t *bio)
 		if (slen < 0) break;
 
 		t->responses++;
+		if ((slen >= TEST_MATCH_LEN) && (buffer[0] == 0) && (buffer[1] == 0) && (buffer[2] == 0)) {
+			t->seen[buffer[3]]++;
+		}
 		memcpy(t->last, buffer, slen);
 		t->last_len = slen;
 	}
@@ -658,6 +805,35 @@ static ssize_t request_send(test_t *t, uint32_t id, size_t len)
 	request_make(buffer, id, len);
 	return fr_bio_write((fr_bio_t *) t->quic, NULL, buffer, len);
 }
+
+/** Make a request which carries its own length, for a multi-request stream
+ *
+ */
+static ssize_t framed_send(test_t *t, uint32_t id, size_t len)
+{
+	uint8_t buffer[TEST_MAX_MESSAGE];
+
+	request_make(buffer, id, len);
+	buffer[TEST_LENGTH_OFFSET] = len >> 8;
+	buffer[TEST_LENGTH_OFFSET + 1] = len & 0xff;
+	return fr_bio_write((fr_bio_t *) t->quic, NULL, buffer, len);
+}
+
+/** Set up a test for a multi-request stream
+ *
+ */
+static void test_init_multi(test_t *t, srv_mode_t mode, fr_bio_quic_stream_mode_t stream_mode)
+{
+	test_init(t, mode);
+	t->srv.framed = true;
+	t->cfg.stream_mode = stream_mode;
+	t->cfg.length_offset = TEST_LENGTH_OFFSET;
+	t->cfg.length_len = 2;
+	t->cfg.min_message_size = TEST_MIN_FRAMED;
+	t->cfg.max_outstanding = 256;
+	t->read_in_resume = true;
+}
+
 
 /*
  *	The tests.
@@ -1299,6 +1475,315 @@ static void test_free_with_requests(void)
 
 	test_free(&t);
 }
+
+/** The framing of a multi-request stream is checked
+ *
+ */
+static void test_multi_alloc_checks(void)
+{
+	test_t			t;
+	fr_bio_quic_config_t	cfg;
+
+	test_init_multi(&t, SRV_ECHO, FR_BIO_QUIC_STREAM_MULTI);
+
+	TEST_CASE("A multi-request stream needs a length field");
+	cfg = t.cfg;
+	cfg.length_len = 0;
+	TEST_CHECK(fr_bio_quic_client_alloc(t.ctx, t.fd, t.ssl_ctx, t.el, &cfg) == NULL);
+
+	cfg.length_len = 5;
+	TEST_CHECK(fr_bio_quic_client_alloc(t.ctx, t.fd, t.ssl_ctx, t.el, &cfg) == NULL);
+
+	TEST_CASE("A multi-request stream needs match bytes");
+	cfg = t.cfg;
+	cfg.match_len = 0;
+	TEST_CHECK(fr_bio_quic_client_alloc(t.ctx, t.fd, t.ssl_ctx, t.el, &cfg) == NULL);
+
+	TEST_CASE("The smallest message must hold the length and the match bytes");
+	cfg = t.cfg;
+	cfg.min_message_size = TEST_LENGTH_OFFSET + 1;
+	TEST_CHECK(fr_bio_quic_client_alloc(t.ctx, t.fd, t.ssl_ctx, t.el, &cfg) == NULL);
+
+	cfg.min_message_size = TEST_MAX_MESSAGE + 1;
+	TEST_CHECK(fr_bio_quic_client_alloc(t.ctx, t.fd, t.ssl_ctx, t.el, &cfg) == NULL);
+
+	TEST_CASE("max_outstanding must be set");
+	cfg = t.cfg;
+	cfg.max_outstanding = 0;
+	TEST_CHECK(fr_bio_quic_client_alloc(t.ctx, t.fd, t.ssl_ctx, t.el, &cfg) == NULL);
+
+	TEST_CASE("A good configuration works");
+	TEST_CHECK(test_connect(&t));
+
+	test_free(&t);
+}
+
+/** Many requests on one stream, and their responses
+ *
+ */
+static void test_multi_round_trip(void)
+{
+	test_t		t;
+	unsigned int	i;
+
+	test_init_multi(&t, SRV_ECHO, FR_BIO_QUIC_STREAM_MULTI);
+	TEST_ASSERT(test_connect(&t));
+
+	for (i = 0; i < 20; i++) TEST_CHECK(framed_send(&t, i, 32 + i) == (ssize_t) (32 + i));
+
+	TEST_CHECK(RUN_UNTIL(&t, t.responses >= 20));
+	TEST_MSG("responses = %u, server requests %u", t.responses, t.srv.requests);
+	for (i = 0; i < 20; i++) TEST_CHECK(t.seen[i] == 1);
+
+	TEST_CASE("All of the requests went on one stream");
+	TEST_CHECK(t.srv.accepted == 1);
+	TEST_CHECK(t.srv.requests == 20);
+
+	TEST_CASE("A message whose length field is wrong is refused");
+	{
+		uint8_t buffer[64];
+
+		request_make(buffer, 99, sizeof(buffer));
+		buffer[TEST_LENGTH_OFFSET] = 0;
+		buffer[TEST_LENGTH_OFFSET + 1] = sizeof(buffer) - 1;
+		TEST_CHECK(fr_bio_write((fr_bio_t *) t.quic, NULL, buffer, sizeof(buffer)) < 0);
+		TEST_CHECK(fr_bio_write((fr_bio_t *) t.quic, NULL, buffer, TEST_MIN_FRAMED - 1) < 0);
+	}
+
+	test_free(&t);
+}
+
+/** Responses which come back in a different order are matched to their requests
+ *
+ */
+static void test_multi_out_of_order(void)
+{
+	test_t		t;
+	unsigned int	i;
+
+	test_init_multi(&t, SRV_REVERSE, FR_BIO_QUIC_STREAM_MULTI);
+	t.srv.batch = 4;
+	TEST_ASSERT(test_connect(&t));
+
+	for (i = 0; i < 4; i++) TEST_CHECK(framed_send(&t, i, 40) == 40);
+
+	TEST_CHECK(RUN_UNTIL(&t, t.responses >= 4));
+	for (i = 0; i < 4; i++) TEST_CHECK(t.seen[i] == 1);
+
+	test_free(&t);
+}
+
+/** A response which matches no request is thrown away
+ *
+ */
+static void test_multi_mismatch(void)
+{
+	test_t		t;
+
+	test_init_multi(&t, SRV_MISMATCH, FR_BIO_QUIC_STREAM_MULTI);
+	TEST_ASSERT(test_connect(&t));
+
+	TEST_CHECK(framed_send(&t, 1, 40) == 40);
+	TEST_CHECK(RUN_UNTIL(&t, t.srv.requests == 1));
+	run_for(&t, fr_time_delta_from_msec(100));
+
+	TEST_CHECK(t.responses == 0);
+	TEST_CHECK(t.failed == 0);
+
+	test_free(&t);
+}
+
+/** A response which is too large is skipped, and the next one is read
+ *
+ */
+static void test_multi_oversize(void)
+{
+	test_t		t;
+
+	test_init_multi(&t, SRV_OVERSIZE, FR_BIO_QUIC_STREAM_MULTI);
+	TEST_ASSERT(test_connect(&t));
+
+	TEST_CHECK(framed_send(&t, 1, 40) == 40);
+	TEST_CHECK(framed_send(&t, 2, 40) == 40);
+
+	TEST_CHECK(RUN_UNTIL(&t, t.responses >= 1));
+	run_for(&t, fr_time_delta_from_msec(100));
+
+	TEST_CHECK(t.responses == 1);
+	TEST_CHECK(t.seen[1] == 0);
+	TEST_CHECK(t.seen[2] == 1);
+	TEST_CHECK(t.failed == 0);
+
+	test_free(&t);
+}
+
+/** A length field which is too small means that the framing is lost, which closes the connection
+ *
+ */
+static void test_multi_bad_length(void)
+{
+	test_t t;
+
+	test_init_multi(&t, SRV_SHORT, FR_BIO_QUIC_STREAM_MULTI);
+	TEST_ASSERT(test_connect(&t));
+
+	TEST_CHECK(framed_send(&t, 1, 40) == 40);
+	TEST_CHECK(RUN_UNTIL(&t, t.failed == 1));
+	TEST_CHECK(RUN_UNTIL(&t, t.srv.closed));
+	TEST_CHECK(t.srv.close_code == ERROR_PROTOCOL);
+
+	test_free(&t);
+}
+
+/** The server must not end the multi-request stream
+ *
+ */
+static void test_multi_server_fin(void)
+{
+	test_t t;
+
+	test_init_multi(&t, SRV_FIN, FR_BIO_QUIC_STREAM_MULTI);
+	TEST_ASSERT(test_connect(&t));
+
+	TEST_CHECK(framed_send(&t, 1, 40) == 40);
+	TEST_CHECK(RUN_UNTIL(&t, t.failed == 1));
+	TEST_CHECK(RUN_UNTIL(&t, t.srv.closed));
+	TEST_CHECK(t.srv.close_code == ERROR_PROTOCOL);
+
+	test_free(&t);
+}
+
+/** A reset of the multi-request stream fails every request on it, and the next write opens a new one
+ *
+ */
+static void test_multi_reset(void)
+{
+	test_t		t;
+
+	test_init_multi(&t, SRV_RESET, FR_BIO_QUIC_STREAM_MULTI);
+	TEST_ASSERT(test_connect(&t));
+
+	TEST_CHECK(framed_send(&t, 1, 40) == 40);
+	TEST_CHECK(framed_send(&t, 2, 40) == 40);
+	TEST_CHECK(RUN_UNTIL(&t, t.stream_reset == 2));
+	TEST_CHECK(t.reset_code == ERROR_DISCARDED);
+	TEST_CHECK(t.failed == 0);
+
+	TEST_CASE("The next request opens a new stream");
+	t.srv.mode = SRV_ECHO;
+	TEST_CHECK(framed_send(&t, 3, 40) == 40);
+	TEST_CHECK(RUN_UNTIL(&t, t.responses >= 1));
+	TEST_CHECK(t.seen[3] == 1);
+	TEST_CHECK(t.srv.accepted == 2);
+
+	test_free(&t);
+}
+
+/** At most max_outstanding requests wait for responses
+ *
+ */
+static void test_multi_max_outstanding(void)
+{
+	test_t		t;
+	unsigned int	i;
+
+	test_init_multi(&t, SRV_REVERSE, FR_BIO_QUIC_STREAM_MULTI);
+	t.cfg.max_outstanding = 4;
+	t.srv.batch = 5;		/* never reached, until the client sends a fifth */
+	TEST_ASSERT(test_connect(&t));
+
+	for (i = 0; i < 4; i++) TEST_CHECK(framed_send(&t, i, 40) == 40);
+	TEST_CHECK(framed_send(&t, 4, 40) == fr_bio_error(IO_WOULD_BLOCK));
+	TEST_CHECK(t.write_blocked == 1);
+
+	TEST_CASE("Writes resume when responses arrive");
+	t.srv.batch = 4;
+	TEST_CHECK(RUN_UNTIL(&t, t.write_resume == 1));
+	TEST_CHECK(RUN_UNTIL(&t, t.responses >= 4));
+	TEST_CHECK(framed_send(&t, 4, 40) == 40);
+
+	test_free(&t);
+}
+
+/** A cancelled request on the multi-request stream is forgotten, and its response thrown away
+ *
+ */
+static void test_multi_cancel(void)
+{
+	test_t		t;
+	uint8_t		match[TEST_MATCH_LEN];
+
+	test_init_multi(&t, SRV_REVERSE, FR_BIO_QUIC_STREAM_MULTI);
+	t.srv.batch = 2;
+	TEST_ASSERT(test_connect(&t));
+
+	TEST_CHECK(framed_send(&t, 1, 40) == 40);
+	request_make(match, 1, TEST_MATCH_LEN);
+	fr_bio_quic_cancel(t.quic, match);
+	TEST_CHECK(framed_send(&t, 2, 40) == 40);
+
+	TEST_CHECK(RUN_UNTIL(&t, t.responses >= 1));
+	run_for(&t, fr_time_delta_from_msec(100));
+
+	TEST_CHECK(t.responses == 1);
+	TEST_CHECK(t.seen[1] == 0);
+	TEST_CHECK(t.seen[2] == 1);
+
+	test_free(&t);
+}
+
+/** In auto mode, requests have their own streams until the server runs out, then share one
+ *
+ * The server holds every stream until the client has sent all of the requests.  OpenSSL gives
+ * the client 100 streams to start with, and the bio keeps the last one for the shared stream.
+ */
+static void test_auto(void)
+{
+	test_t		t;
+	unsigned int	i;
+
+	test_init_multi(&t, SRV_HOLD, FR_BIO_QUIC_STREAM_AUTO);
+	TEST_ASSERT(test_connect(&t));
+
+	for (i = 0; i < 150; i++) {
+		TEST_CHECK(framed_send(&t, i, 32) == 32);
+		TEST_MSG("request %u", i);
+	}
+	TEST_CHECK(t.write_blocked == 0);
+
+	t.srv.mode = SRV_ECHO;
+	TEST_CHECK(RUN_UNTIL(&t, t.responses >= 150));
+	TEST_MSG("responses = %u", t.responses);
+	for (i = 0; i < 150; i++) TEST_CHECK(t.seen[i] == 1);
+
+	TEST_CASE("99 streams with one request, and one shared stream");
+	TEST_CHECK(t.srv.accepted == 100);
+	TEST_MSG("streams = %u", t.srv.accepted);
+
+	test_free(&t);
+}
+
+/** Freeing the bio with requests waiting on the multi-request stream
+ *
+ */
+static void test_multi_free_with_requests(void)
+{
+	test_t		t;
+	unsigned int	i;
+
+	test_init_multi(&t, SRV_SILENT, FR_BIO_QUIC_STREAM_MULTI);
+	TEST_ASSERT(test_connect(&t));
+
+	for (i = 0; i < 10; i++) TEST_CHECK(framed_send(&t, i, 40) == 40);
+	TEST_CHECK(RUN_UNTIL(&t, (t.srv.requests == 10) && (t.srv.accepted == 1)));
+	run_for(&t, fr_time_delta_from_msec(50));
+
+	TALLOC_FREE(t.quic);
+	TEST_CHECK(RUN_UNTIL(&t, t.srv.closed));
+	TEST_CHECK(t.stream_reset == 0);
+
+	test_free(&t);
+}
 #endif
 
 TEST_LIST = {
@@ -1323,6 +1808,18 @@ TEST_LIST = {
 	{ "server_identity",		test_server_identity },
 	{ "no_client_cert",		test_no_client_cert },
 	{ "free_with_requests",		test_free_with_requests },
+	{ "multi_alloc_checks",		test_multi_alloc_checks },
+	{ "multi_round_trip",		test_multi_round_trip },
+	{ "multi_out_of_order",		test_multi_out_of_order },
+	{ "multi_mismatch",		test_multi_mismatch },
+	{ "multi_oversize",		test_multi_oversize },
+	{ "multi_bad_length",		test_multi_bad_length },
+	{ "multi_server_fin",		test_multi_server_fin },
+	{ "multi_reset",		test_multi_reset },
+	{ "multi_max_outstanding",	test_multi_max_outstanding },
+	{ "multi_cancel",		test_multi_cancel },
+	{ "auto",			test_auto },
+	{ "multi_free_with_requests",	test_multi_free_with_requests },
 #endif
 	TEST_TERMINATOR
 };
