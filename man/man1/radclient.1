@@ -145,8 +145,17 @@ RADIUS server.
 .sp
 \fB\-P proto\fP
 .RS 4
-Use \fIproto\fP transport protocol ("tcp" or "udp"). Only available if
+Use \fIproto\fP transport protocol ("tcp", "udp" or "quic"). Only available if
 FreeRADIUS is compiled with TCP transport support.
+.sp
+"quic" is the experimental RADIUS/1.1 over QUIC transport
+(draft\-local\-radext\-radius\-quic), and needs OpenSSL 4.0 or later. All
+requests go over one QUIC connection to port 2084 by default, and are
+matched to their responses by the RADIUS/1.1 Token. There is no shared
+secret, so the \fIsecret\fP argument may be left out, and is ignored if it is
+given. Requests are never retransmitted over QUIC: a request which has no
+response after \fItimeout\fP seconds is lost, whatever the \fI\-r\fP option is.
+The server certificate is always verified, see \fI\-T\fP.
 .RE
 .sp
 \fB\-q\fP
@@ -176,6 +185,30 @@ can be seen by others on the local system), read it instead from
 .RS 4
 Wait \fItimeout\fP seconds before deciding that the NAS has not responded
 to a request, and re\-sending the packet. The default timeout is 3.
+.RE
+.sp
+\fB\-T item=value\fP
+.RS 4
+Set a QUIC item, with \fI\-P quic\fP. This option may be given more than
+once. The items have the same names as in the "tls" and "quic"
+sections of the "radius" module.
+.sp
+\fIca_file=<file>\fP \- CA certificates which the server certificate must
+chain to. Either \fIca_file\fP or \fIca_path\fP is required. The system CAs
+are not trusted.
+.br
+\fIca_path=<dir>\fP \- Directory of CA certificates.
+.br
+\fIcertificate_file=<file>\fP \- Client certificate chain, in PEM format.
+.br
+\fIprivate_key_file=<file>\fP \- Client private key, in PEM format.
+Defaults to \fIcertificate_file\fP.
+.br
+\fIprivate_key_password=<password>\fP \- Password for an encrypted private key.
+.br
+\fIserver_name=<name>\fP \- Name which is sent as SNI, and which must be in
+the server certificate. Without it, the server certificate must
+contain the IP address of the server.
 .RE
 .sp
 \fB\-v\fP

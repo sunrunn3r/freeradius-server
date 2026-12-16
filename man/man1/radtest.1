@@ -6,7 +6,9 @@ radtest - send packets to a RADIUS server, show reply
 .RB [ \-d
 .IR raddb_directory ]
 .RB [ \-P
-.IR tcp/udp ]
+.IR tcp/udp/quic ]
+.RB [ \-T
+.IR item=value ]
 .RB [ \-t
 .IR pap/chap/mschap/eap-md5 ]
 .RB [ \-x
@@ -31,8 +33,17 @@ The directory that contains the RADIUS dictionary files. Defaults to
 \fI/etc/raddb\fP.
 
 .IP "\-P\ \fIproto\fP"
-Use \fIproto\fP transport protocol ("tcp" or "udp").
+Use \fIproto\fP transport protocol ("tcp", "udp" or "quic").
 Only available if FreeRADIUS is compiled with TCP transport support.
+"quic" is the experimental RADIUS/1.1 over QUIC transport.  The
+\fIsecret\fP is ignored with "quic", but it must still be given.
+
+.IP "\-T\ \fIitem=value\fP"
+Pass a QUIC item to \fBradclient\fP(1), with \fI\-P quic\fP.  This option
+may be given more than once.  The items are \fIca_file\fP, \fIca_path\fP,
+\fIcertificate_file\fP, \fIprivate_key_file\fP, \fIprivate_key_password\fP and
+\fIserver_name\fP,
+see \fBradclient\fP(1).
 
 .IP "\-x"
 Enables debugging output for the RADIUS client.
