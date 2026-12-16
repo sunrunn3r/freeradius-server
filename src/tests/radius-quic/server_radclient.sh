@@ -2,7 +2,8 @@
 #
 #  Check that proto_radius_quic answers radclient: Access-Accept,
 #  Access-Reject, Accounting-Response and Status-Server, a request which the
-#  server discards, and many requests in parallel, each on its own stream.
+#  server discards, and many requests in parallel, each on its own stream,
+#  and then all on one stream with '-T multiplex=yes'.
 #
 #  $Id$
 #
@@ -51,9 +52,26 @@ $RADCLIENT -D "$DICT_PATH" -P quic -c 4 $FILES -s $TLS "127.0.0.1:$PORT" auth > 
 RC=$?
 expect 0 "Accepted      : 200" "200 requests, 50 in parallel"
 
+streams=$(sed -n 's/.*proto_radius_quic - Received Access-Request .* stream \([0-9]*\) .*/\1/p' "$SERVER_LOG" | \
+	sort -u | wc -l)
+[ "$streams" -ge 200 ] || fail "200 requests used only $streams streams, expected one each"
+
+#
+#  The same, all on one stream.  The server logs the stream of each request.
+#
+lines=$(wc -l < "$SERVER_LOG")
+
+$RADCLIENT -D "$DICT_PATH" -P quic -c 4 $FILES -s $TLS -T multiplex=yes "127.0.0.1:$PORT" auth > "$LOG" 2>&1
+RC=$?
+expect 0 "Accepted      : 200" "200 requests, 50 in parallel, on one stream"
+
+streams=$(tail -n "+$((lines + 1))" "$SERVER_LOG" | \
+	sed -n 's/.*proto_radius_quic - Received Access-Request .* stream \([0-9]*\) .*/\1/p' | sort -u | wc -l)
+[ "$streams" -eq 1 ] || fail "200 requests with '-T multiplex=yes' used $streams streams, expected one"
+
 server_stop
 
-count=$(grep -c "Sending Access-Accept" "$SERVER_LOG")
-[ "$count" -ge 202 ] || fail "radiusd sent $count Access-Accepts, expected at least 202"
+count=$(grep -c "Sending Access-Accept .* via socket" "$SERVER_LOG")
+[ "$count" -ge 402 ] || fail "radiusd sent $count Access-Accepts, expected at least 402"
 
 pass

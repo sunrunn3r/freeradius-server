@@ -140,9 +140,19 @@ static conf_parser_t const radius_tls_config[] = {
 static conf_parser_t const quic_config[] = {
 	{ FR_CONF_OFFSET("server_name", rlm_radius_t, quic_server_name) },
 	{ FR_CONF_OFFSET("idle_timeout", rlm_radius_t, quic_idle_timeout), .dflt = "600" },
+	{ FR_CONF_OFFSET("multiplex", rlm_radius_t, quic_multiplex), .dflt = "auto" },
 
 	CONF_PARSER_TERMINATOR
 };
+#endif
+
+#ifdef WITH_TLS_QUIC
+static fr_table_num_sorted_t const quic_multiplex_names[] = {
+	{ L("auto"),	FR_BIO_QUIC_STREAM_AUTO },
+	{ L("no"),	FR_BIO_QUIC_STREAM_SINGLE },
+	{ L("yes"),	FR_BIO_QUIC_STREAM_MULTI },
+};
+static size_t quic_multiplex_names_len = NUM_ELEMENTS(quic_multiplex_names);
 #endif
 
 static conf_parser_t const udp_config[] = {
@@ -840,6 +850,13 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 
 		FR_TIME_DELTA_BOUND_CHECK("quic.idle_timeout", inst->quic_idle_timeout, >=, fr_time_delta_from_sec(10));
 		FR_TIME_DELTA_BOUND_CHECK("quic.idle_timeout", inst->quic_idle_timeout, <=, fr_time_delta_from_sec(86400));
+
+		inst->quic_stream_mode = fr_table_value_by_str(quic_multiplex_names, inst->quic_multiplex, -1);
+		if (inst->quic_stream_mode < 0) {
+			cf_log_err(conf, "Invalid value 'quic.multiplex = %s'.  It must be 'no', 'yes' or 'auto'",
+				   inst->quic_multiplex);
+			return -1;
+		}
 
 		/*
 		 *	RADIUS/QUIC is always RADIUS/1.1, which has no shared secret.  The encoder still wants one.

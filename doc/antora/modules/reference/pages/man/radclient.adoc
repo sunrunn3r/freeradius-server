@@ -145,6 +145,9 @@ The server certificate is always verified, see _-T_.
 * _server_name=<name>_ - Name which is sent as SNI, and which must be in
   the server certificate. Without it, the server certificate must
   contain the IP address of the server.
+* _multiplex=<no|yes|auto>_ - Whether many requests share one stream.
+  The default _auto_ uses one stream per request, and a shared stream
+  only when the server allows no more streams.
 
 *-v*::
   Print out version information.

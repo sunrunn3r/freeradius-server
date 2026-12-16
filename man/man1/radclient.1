@@ -209,6 +209,10 @@ Defaults to \fIcertificate_file\fP.
 \fIserver_name=<name>\fP \- Name which is sent as SNI, and which must be in
 the server certificate. Without it, the server certificate must
 contain the IP address of the server.
+.br
+\fImultiplex=<no|yes|auto>\fP \- Whether many requests share one stream.
+The default \fIauto\fP uses one stream per request, and a shared stream
+only when the server allows no more streams.
 .RE
 .sp
 \fB\-v\fP
