@@ -32,6 +32,9 @@
 #include <freeradius-devel/tls/base.h>
 #include <freeradius-devel/tls/connection.h>
 #include <freeradius-devel/bio/tls.h>
+#include <freeradius-devel/bio/quic.h>
+#include <freeradius-devel/radius/quic.h>
+#include <freeradius-devel/tls/version.h>
 #endif
 
 /*
@@ -74,6 +77,10 @@ struct rlm_radius_s {
 #ifdef WITH_TLS
 	fr_tls_conf_t		*tls_conf;		//!< Parsed "tls" section.  If set, we use RADIUS/TLS, or RADIUS/DTLS for UDP.
 #endif
+
+	bool			quic;			//!< Use RADIUS/QUIC.  Set when the "udp" section has a "quic" section.
+	char const		*quic_server_name;	//!< Name to check in the server certificate, and to send as SNI.
+	fr_time_delta_t		quic_idle_timeout;	//!< QUIC idle timeout which we ask for.
 
 	uint32_t		max_packet_size;	//!< Maximum packet size.
 	uint16_t		max_send_coalesce;	//!< Maximum number of packets to coalesce into one mmsg call.
