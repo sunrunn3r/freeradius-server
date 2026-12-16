@@ -35,6 +35,9 @@ expect 1 "require '-T certificate_file'" "key without certificate"
 rc_run "$REQUEST" -P quic -T "ca_file=$CA_FILE" -T private_key_password=x "$DEST" auth
 expect 1 "require '-T certificate_file'" "password without certificate"
 
+rc_run "$REQUEST" -P quic -T "ca_file=$CA_FILE" -T multiplex=sometimes "$DEST" auth
+expect 1 "Invalid '-T multiplex=sometimes'.  It must be 'no', 'yes' or 'auto'" "bad multiplex"
+
 rc_run "$REQUEST" -P udp -T "ca_file=$CA_FILE" "$DEST" auth testing123
 expect 1 "'-T' can only be used with '-P quic'" "-T without -P quic"
 

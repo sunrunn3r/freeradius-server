@@ -102,10 +102,12 @@ expect() {
 #  server_start.
 #
 #    MAX_STREAMS  max_streams of the listener
+#    MAX_REQUESTS max_requests of the listener
 #    SERVER_CA    CA which must sign the client certificates
 #    CLIENT_ADDR  address of the only RADIUS client
 #
 MAX_STREAMS=256
+MAX_REQUESTS=256
 SERVER_CA="$CA_FILE"
 CLIENT_ADDR=127.0.0.1
 
@@ -125,7 +127,8 @@ radiusd_start() {
 	mkdir -p "$2"
 	rm -f "$3"
 
-	OUTPUT="$2" PORT="$PORT" FRONT_PORT="$FRONT_PORT" MAX_STREAMS="$MAX_STREAMS" \
+	OUTPUT="$2" PORT="$PORT" FRONT_PORT="$FRONT_PORT" \
+		MAX_STREAMS="$MAX_STREAMS" MAX_REQUESTS="$MAX_REQUESTS" \
 		SERVER_CA="$SERVER_CA" CLIENT_ADDR="$CLIENT_ADDR" \
 		$RADIUSD -d "${CONF_DIR:-$TESTDIR}" -D "$DICT_PATH" -n "$1" -fm -xx -e 60 -l stdout \
 		> "$3" 2>&1 &

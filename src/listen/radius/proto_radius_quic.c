@@ -19,11 +19,15 @@
  * @file proto_radius_quic.c
  * @brief RADIUS handler for QUIC (experimental, draft-local-radext-radius-quic).
  *
- * RADIUS/QUIC carries RADIUS/1.1 (RFC 9765) requests on client-initiated bidirectional QUIC streams.  Each
- * stream carries one request: the client sends the request then a FIN, and the server sends the response on
- * the same stream, then a FIN.  Data after the request, before the FIN, is a protocol error.
+ * RADIUS/QUIC carries RADIUS/1.1 (RFC 9765) requests on client-initiated bidirectional QUIC streams.  Usually
+ * a stream carries one request: the client sends the request then a FIN, and the server sends the response on
+ * the same stream, then a FIN.  A client may also send many requests on one stream ("multi-request stream"),
+ * and match the responses by Token.  The server sends each response on the stream of its request, as one
+ * whole packet, and sends the FIN once the client has sent its FIN, and every request has been answered or
+ * discarded.
  *
- * When the server discards the request, it resets the stream with REQUEST_DISCARDED.
+ * When the server discards the only request on a stream, it resets the stream with REQUEST_DISCARDED.  On a
+ * multi-request stream, or before we know how many requests the stream carries, it discards silently.
  *
  * This transport looks like an unconnected UDP socket to the master IO handler.  There is one UDP socket,
  * and OpenSSL demultiplexes the QUIC connections and streams on it.  So:
@@ -43,8 +47,8 @@
  * Every SSL object belongs to one talloc'd structure, whose destructor frees it.  Streams are freed before
  * their connection, and connections before the listener.
  *
- * Memory use is bounded.  Each connection has at most max_streams streams, each of which carries at most one
- * request.  Each stream buffers at most one request of max_packet_size.  Each connection buffers at
+ * Memory use is bounded.  Each connection has at most max_streams streams and max_requests requests in
+ * progress.  Each stream buffers at most one partial request of max_packet_size.  Each connection buffers at
  * most QUIC_MAX_PENDING of responses which OpenSSL has not yet taken.
  *
  * @copyright 2026 The FreeRADIUS server project.
@@ -95,6 +99,7 @@ typedef struct {
 
 	uint32_t			max_connections;	//!< Most QUIC connections on this listener.
 	uint32_t			max_streams;		//!< Most streams open at once on one connection.
+	uint32_t			max_requests;		//!< Most requests in progress on one connection.
 
 	fr_time_delta_t			handshake_timeout;	//!< Close connections which take longer to
 								///< complete the handshake.
@@ -132,6 +137,7 @@ static const conf_parser_t quic_listen_config[] = {
 
 	{ FR_CONF_OFFSET("max_connections", proto_radius_quic_t, max_connections), .dflt = "256" } ,
 	{ FR_CONF_OFFSET("max_streams", proto_radius_quic_t, max_streams), .dflt = "256" } ,
+	{ FR_CONF_OFFSET("max_requests", proto_radius_quic_t, max_requests), .dflt = "256" } ,
 
 	{ FR_CONF_OFFSET("handshake_timeout", proto_radius_quic_t, handshake_timeout), .dflt = "10.0" } ,
 	{ FR_CONF_OFFSET("request_timeout", proto_radius_quic_t, request_timeout), .dflt = "5.0" } ,
@@ -190,7 +196,7 @@ struct proto_radius_quic_request_s {
 	fr_dlist_t			ready_entry;		//!< In thread->ready, while QUIC_REQUEST_READY.
 };
 
-/** One client-initiated bidirectional stream, carrying one request
+/** One client-initiated bidirectional stream, carrying one or more requests
  *
  */
 struct proto_radius_quic_stream_s {
@@ -441,9 +447,9 @@ static void quic_stream_reset(proto_radius_quic_stream_t *stream, fr_radius_quic
 
 /** Finish a stream once the client has sent its FIN, and every request on it is answered or discarded
  *
- * When we discarded the request, we reset the stream so that the client knows at once.  Otherwise we send
- * the FIN.  The client sends its FIN straight after the request, so we wait for it before resetting the
- * stream.  Otherwise the client could see the reset before it has finished sending.
+ * When the stream carried one request, and we discarded it, we reset the stream so that the client knows at
+ * once.  Otherwise we send the FIN.  We cannot reset a stream with a discarded request before we see the
+ * client's FIN, as the stream may carry more requests.
  *
  * @return
  *	- 0 the stream is not finished.
@@ -975,6 +981,19 @@ static void quic_request_alloc(proto_radius_quic_stream_t *stream, fr_time_t now
 
 	if (stream->num_read < UINT32_MAX) stream->num_read++;
 
+	/*
+	 *	A client can send many requests on one stream, so we limit the requests per connection
+	 *	separately from the streams.
+	 */
+	if (conn->num_requests >= thread->inst->max_requests) {
+		RATE_LIMIT_GLOBAL(WARN, "proto_radius_quic - Connection %s has too many requests in progress "
+				  "(max_requests = %u)", conn->name, thread->inst->max_requests);
+		thread->stats.total_packets_dropped++;
+		stream->discard_code = FR_RADIUS_QUIC_EXCESSIVE_LOAD;
+		TALLOC_FREE(stream->packet);
+		return;
+	}
+
 	MEM(request = talloc_zero(stream, proto_radius_quic_request_t));
 	*request = (proto_radius_quic_request_t) {
 		.stream = stream,
@@ -991,11 +1010,11 @@ static void quic_request_alloc(proto_radius_quic_stream_t *stream, fr_time_t now
 	talloc_set_destructor(request, _quic_request_free);
 }
 
-/** Read the request from a stream
+/** Read as many packets as we can from a stream
  *
- * The request is the RADIUS header, and the rest of the packet as given by the Length field.  Then the client
- * sends the FIN.  A FIN in the middle of the packet, data after the packet, or a Length field of less than 20,
- * is a protocol error, which closes the connection.
+ * Each packet is the RADIUS header, and the rest of the packet as given by the Length field.  The next packet
+ * starts at the next octet.  The client may send the FIN between packets.  A FIN in the middle of a packet,
+ * or a Length field of less than 20, is a protocol error, which closes the connection.
  *
  * @return
  *	- 0 the stream is still open.
@@ -1015,14 +1034,6 @@ static int quic_stream_read(proto_radius_quic_stream_t *stream, fr_time_t now)
 			return quic_stream_read_failed(stream);
 		}
 
-		/*
-		 *	Each stream carries only one request.
-		 */
-		if (stream->num_read > 0) {
-			quic_conn_protocol_error(stream->conn, "Client sent data after the request");
-			return -1;
-		}
-
 		if (stream->received == 0) stream->packet_start = now;
 
 		stream->received += got;
@@ -1036,7 +1047,7 @@ static int quic_stream_read(proto_radius_quic_stream_t *stream, fr_time_t now)
 
 		/*
 		 *	It's a valid packet length, but we were told not to accept packets this large.  We read
-		 *	and discard it, and reset the stream once the client has sent the FIN.
+		 *	and discard it, as the stream may carry more packets.
 		 */
 		if (stream->packet_len > inst->max_packet_size) {
 			RATE_LIMIT_GLOBAL(INFO, "proto_radius_quic - Discarding packet of length %zu "
@@ -1178,9 +1189,9 @@ static void quic_process(proto_radius_quic_thread_t *thread)
 
 			/*
 			 *	A client which sends a packet slowly, or never finishes it, holds one of the
-			 *	max_streams slots, and memory.  So we time out partial packets, and streams
-			 *	which have never carried anything.  Once the request has been read, the stream
-			 *	waits for the FIN, and is bounded by max_streams.
+			 *	max_streams slots, and memory.  So we time out partial packets.  A stream which
+			 *	has carried requests may then sit idle, as the client may reuse it.  But a
+			 *	stream which has never carried anything is timed out.
 			 */
 			if (((stream->received > 0) &&
 			     fr_time_gt(now, fr_time_add(stream->packet_start, inst->request_timeout))) ||
@@ -1406,7 +1417,8 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 	fr_assert(buffer_len >= RADIUS_HEADER_LENGTH);
 
 	/*
-	 *	The request is answered.
+	 *	The request is answered.  The stream stays open until all of its requests are answered or
+	 *	discarded.
 	 */
 	stream = request->stream;
 	talloc_free(request);
@@ -1808,6 +1820,9 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 
 	FR_INTEGER_BOUND_CHECK("max_streams", inst->max_streams, >=, 1);
 	FR_INTEGER_BOUND_CHECK("max_streams", inst->max_streams, <=, 65536);
+
+	FR_INTEGER_BOUND_CHECK("max_requests", inst->max_requests, >=, 1);
+	FR_INTEGER_BOUND_CHECK("max_requests", inst->max_requests, <=, 65536);
 
 	FR_TIME_DELTA_BOUND_CHECK("handshake_timeout", inst->handshake_timeout, >=, fr_time_delta_from_sec(1));
 	FR_TIME_DELTA_BOUND_CHECK("handshake_timeout", inst->handshake_timeout, <=, fr_time_delta_from_sec(60));

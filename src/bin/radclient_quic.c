@@ -47,6 +47,7 @@ RCSID("$Id$")
 #include <freeradius-devel/tls/strerror.h>
 #include <freeradius-devel/util/event.h>
 #include <freeradius-devel/util/nbo.h>
+#include <freeradius-devel/util/table.h>
 #include <openssl/x509v3.h>
 
 /*
@@ -58,6 +59,7 @@ static char const		*certificate_file = NULL;
 static char const		*private_key_file = NULL;
 static char const		*private_key_password = NULL;
 static char const		*server_name = NULL;
+static fr_bio_quic_stream_mode_t stream_mode = FR_BIO_QUIC_STREAM_AUTO;
 static bool			configured = false;
 
 static fr_event_list_t		*el = NULL;
@@ -69,6 +71,13 @@ static rc_quic_reply_t		reply_cb = NULL;
 static bool			connected = false;
 static bool			failed = false;
 static TALLOC_CTX		*quic_ctx = NULL;	//!< Everything for the connection is allocated here.
+
+static fr_table_num_sorted_t const multiplex_names[] = {
+	{ L("auto"),	FR_BIO_QUIC_STREAM_AUTO },
+	{ L("no"),	FR_BIO_QUIC_STREAM_SINGLE },
+	{ L("yes"),	FR_BIO_QUIC_STREAM_MULTI },
+};
+static size_t multiplex_names_len = NUM_ELEMENTS(multiplex_names);
 
 /** Whether radclient was built with RADIUS/QUIC
  *
@@ -116,6 +125,15 @@ int rc_quic_option(char const *arg)
 
 	} else if (ITEM("server_name")) {
 		server_name = value;
+
+	} else if (ITEM("multiplex")) {
+		int mode = fr_table_value_by_str(multiplex_names, value, -1);
+
+		if (mode < 0) {
+			fr_strerror_printf("Invalid '-T multiplex=%s'.  It must be 'no', 'yes' or 'auto'", value);
+			return -1;
+		}
+		stream_mode = (fr_bio_quic_stream_mode_t) mode;
 
 	} else {
 		fr_strerror_printf("Unknown item in '-T %s'", arg);
@@ -346,6 +364,11 @@ int rc_quic_connect(fr_ipaddr_t *src_ipaddr, uint16_t *src_port,
 						    .max_message_size = FR_RADIUS_QUIC_MAX_PACKET_SIZE,
 						    .match_offset = 4,		/* the RADIUS/1.1 Token */
 						    .match_len = 4,
+						    .stream_mode = stream_mode,
+						    .length_offset = 2,		/* the RADIUS Length field */
+						    .length_len = 2,
+						    .min_message_size = RADIUS_HEADER_LENGTH,
+						    .max_outstanding = FR_RADIUS_QUIC_MAX_OUTSTANDING,
 						    .idle_timeout = fr_time_delta_from_sec(600),
 						    .error_protocol = FR_RADIUS_QUIC_PROTOCOL_ERROR,
 						    .error_cancelled = FR_RADIUS_QUIC_REQUEST_CANCELLED,

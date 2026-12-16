@@ -43,6 +43,9 @@ check no_tls 1 "RADIUS/QUIC requires a 'tls' section in the 'udp' section"
 conf_insert "$TESTDIR/front.conf" "$CONFDIR/idle_timeout_low.conf" '^				server_name = ' '				idle_timeout = 5'
 check idle_timeout_low 0 'Ignoring "quic.idle_timeout = 5", forcing to "quic.idle_timeout = 10"'
 
+conf_insert "$TESTDIR/front.conf" "$CONFDIR/multiplex_bad.conf" '^				server_name = ' '				multiplex = sometimes'
+check multiplex_bad 1 "Invalid value 'quic.multiplex = sometimes'.  It must be 'no', 'yes' or 'auto'"
+
 conf_insert "$TESTDIR/front.conf" "$CONFDIR/secret.conf" '^			port = ' '			secret = testing123'
 check secret 0 "RADIUS/QUIC does not use a shared secret.  The 'secret' is ignored"
 

@@ -83,6 +83,17 @@ server radius-quic {
 #			max_streams = 256
 
 			#
+			#  max_requests:: The most requests in progress on
+			#  one connection, on all of its streams.  A client
+			#  may send many requests on one stream, so this is
+			#  separate from `max_streams`.  Requests over this
+			#  limit are discarded.  When the request is the only
+			#  one on its stream, the stream is reset with
+			#  EXCESSIVE_LOAD.
+			#
+#			max_requests = 256
+
+			#
 			#  handshake_timeout:: Close connections which have
 			#  not finished the TLS handshake in this time.
 			#
@@ -92,7 +103,9 @@ server radius-quic {
 			#  request_timeout:: Reset streams which have not
 			#  delivered a complete packet in this time, after
 			#  its first octet.  Also reset new streams which
-			#  have delivered nothing in this time.
+			#  have delivered nothing in this time.  A stream
+			#  which has carried requests may stay open and
+			#  idle, as the client may send more on it.
 			#
 #			request_timeout = 5.0
 

@@ -4,8 +4,8 @@
 #  send.  quic_client_test sends it, and says what the server did.
 #
 #  - Framing errors close the connection with PROTOCOL_ERROR (2): a Length
-#    field of less than 20, a FIN before the end of the packet, data after the
-#    packet, two packets on one stream, a malformed attribute, and a
+#    field of less than 20, a FIN before the end of a packet (also when the
+#    data after a whole packet is not a packet), a malformed attribute, and a
 #    unidirectional stream.
 #
 #  - Requests which the server does not answer reset the stream with
@@ -34,7 +34,6 @@ scenario drop "reset 3"
 scenario short_length "$CLOSED" -t 2
 scenario early_fin "$CLOSED" -t 2
 scenario trailing_data "$CLOSED" -t 2
-scenario two_requests "$CLOSED" -t 2
 scenario bad_attribute "$CLOSED" -t 2
 scenario unidirectional "$CLOSED" -t 2
 scenario oversize "reset 3"
@@ -45,13 +44,12 @@ server_stop
 
 for reason in "Packet Length field is less than 20" \
 	      "Stream ended before the end of the packet" \
-	      "Client sent data after the request" \
 	      "Malformed RADIUS packet" \
 	      "Peer opened a unidirectional stream"; do
 	grep -q "Closing connection .* - $reason" "$SERVER_LOG" || fail "radiusd did not close a connection with \"$reason\""
 done
 
-count=$(grep -c "Closing connection .* - Client sent data after the request" "$SERVER_LOG")
-[ "$count" -eq 2 ] || fail "expected two connections closed for data after the request, found $count"
+count=$(grep -c "Closing connection .* - Stream ended before the end of the packet" "$SERVER_LOG")
+[ "$count" -eq 2 ] || fail "expected two connections closed for a FIN in a packet, found $count"
 
 pass

@@ -26,6 +26,8 @@
  * The program opens one connection, runs one scenario, and prints one line saying what the server did:
  *
  *	OUTCOME response <code>		the server answered, and sent the FIN.
+ *	OUTCOME responses <count>	the server sent more than one response on the stream, and then the FIN.
+ *	OUTCOME fin <bytes>		the server sent the FIN after something which is not whole packets.
  *	OUTCOME reset <error>		the server reset the stream.
  *	OUTCOME close <error>		the server closed the connection.
  *	OUTCOME timeout 0		the server did none of those.
@@ -195,12 +197,29 @@ static void stream_outcome(test_client_t *c, test_stream_t *s, int num, uint64_t
 
 			switch (SSL_get_error(s[i].ssl, 0)) {
 			case SSL_ERROR_ZERO_RETURN:
-				if (s[i].received < RADIUS_HEADER_LENGTH) {
+			{
+				size_t		off = 0, count = 0;
+
+				/*
+				 *	Count the whole packets.  Anything left over is reported as "fin".
+				 */
+				while ((s[i].received - off) >= RADIUS_HEADER_LENGTH) {
+					size_t plen = (s[i].buffer[off + 2] << 8) | s[i].buffer[off + 3];
+
+					if ((plen < RADIUS_HEADER_LENGTH) || (plen > (s[i].received - off))) break;
+					off += plen;
+					count++;
+				}
+
+				if ((count == 0) || (off != s[i].received)) {
 					printf("OUTCOME fin %zu\n", s[i].received);
-				} else {
+				} else if (count == 1) {
 					printf("OUTCOME response %u\n", s[i].buffer[0]);
+				} else {
+					printf("OUTCOME responses %zu\n", count);
 				}
 				return;
+			}
 
 			default:
 				break;
@@ -384,6 +403,59 @@ static int scenario_run(test_client_t *c, char const *name)
 		len += packet_access_request(buf + len, 2, "bob");
 		stream_write(c, &s[0], buf, len, true);
 		stream_outcome(c, s, 1, 0);
+		return 0;
+	}
+
+	/*
+	 *	Three requests on one stream, all answered on the same stream.
+	 */
+	if (strcmp(name, "multi") == 0) {
+		if (stream_open(c, &s[0], false) < 0) return 1;
+		len = 0;
+		for (i = 1; i <= 3; i++) len += packet_access_request(buf + len, i, "bob");
+		stream_write(c, &s[0], buf, len, true);
+		stream_outcome(c, s, 1, 0);
+		return 0;
+	}
+
+	/*
+	 *	Three requests on one stream, and the server discards the second one.  On a multi-request
+	 *	stream it discards silently, and answers the others.
+	 */
+	if (strcmp(name, "multi_drop") == 0) {
+		if (stream_open(c, &s[0], false) < 0) return 1;
+		len = packet_access_request(buf, 1, "bob");
+		len += packet_access_request(buf + len, 2, "drop");
+		len += packet_access_request(buf + len, 3, "bob");
+		stream_write(c, &s[0], buf, len, true);
+		stream_outcome(c, s, 1, 0);
+		return 0;
+	}
+
+	/*
+	 *	Three slow requests on one stream, with max_requests = 2 in the test configuration.  The
+	 *	server answers two, and discards the third silently.
+	 */
+	if (strcmp(name, "multi_max_requests") == 0) {
+		if (stream_open(c, &s[0], false) < 0) return 1;
+		len = 0;
+		for (i = 1; i <= 3; i++) len += packet_access_request(buf + len, i, "slow");
+		stream_write(c, &s[0], buf, len, true);
+		stream_outcome(c, s, 1, 0);
+		return 0;
+	}
+
+	/*
+	 *	Three slow requests, each on its own stream, with max_requests = 2 in the test configuration.
+	 *	The server resets the third stream with EXCESSIVE_LOAD.
+	 */
+	if (strcmp(name, "max_requests") == 0) {
+		for (i = 0; i < 3; i++) {
+			if (stream_open(c, &s[i], false) < 0) return 1;
+			len = packet_access_request(buf, i + 1, "slow");
+			stream_write(c, &s[i], buf, len, true);
+		}
+		stream_outcome(c, s, 3, FR_RADIUS_QUIC_EXCESSIVE_LOAD);
 		return 0;
 	}
 

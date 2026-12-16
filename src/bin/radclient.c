@@ -212,6 +212,7 @@ static NEVER_RETURNS void usage(void)
 		fprintf(stderr, "                                    private_key_password=<pw> Password for the private key.\n");
 		fprintf(stderr, "                                    server_name=<name>       Name to check in the server certificate.\n");
 		fprintf(stderr, "                                                             Without it, the server IP address is checked.\n");
+		fprintf(stderr, "                                    multiplex=<no|yes|auto>  Many requests on one stream.  Default auto.\n");
 	}
 	fprintf(stderr, "  -v                                Show program version information.\n");
 	fprintf(stderr, "  -x                                Debugging mode.\n");

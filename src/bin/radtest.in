@@ -18,7 +18,7 @@ usage() {
 	echo "        -P protocol         Select udp (default), tcp or quic" >&2
 	echo "        -T item=value       Set a QUIC item for radclient, with -P quic.  May be repeated." >&2
 	echo "                            item can be ca_file, ca_path, certificate_file," >&2
-	echo "                            private_key_file, private_key_password or server_name." >&2
+	echo "                            private_key_file, private_key_password, server_name or multiplex." >&2
 	echo "                            With -P quic, the secret is ignored, but must still be given." >&2
 	echo "        -x                  Enable debug output" >&2
 	echo "        -4                  Use IPv4 for the NAS address (default)" >&2
