@@ -1,7 +1,7 @@
 #
 #  Tests for RADIUS over QUIC (draft-local-radext-radius-quic): radclient
-#  with '-P quic', and later the proto_radius_quic listener and the rlm_radius
-#  QUIC client.
+#  with '-P quic', the proto_radius_quic listener, and later the rlm_radius
+#  QUIC client.  The server tests run radiusd with radiusd.conf here.
 #
 #  One script per test, as in src/tests/tls.  The comment at the top of each
 #  script says what the test covers.  A script writes a receipt named after
@@ -26,6 +26,12 @@ QUIC_TEST := test.radius-quic
 FILES :=
 
 $(eval $(call TEST_BOOTSTRAP))
+
+#
+#  quic_client_test sends malformed input on purpose, which radclient never
+#  does.  See quic_client_test.c.
+#
+SUBMAKEFILES := quic_client_test.mk
 
 QUIC_DIR    := $(DIR)
 QUIC_OUTPUT := $(OUTPUT)
@@ -57,10 +63,11 @@ QUIC_CMD.${1} := \
 	PORT=$$(QUIC_PORT.${1}) \
 	RADCLIENT=$(call SHELL_QUOTE,$(TEST_BIN)/radclient) \
 	RADIUSD=$(call SHELL_QUOTE,$(TEST_BIN)/radiusd) \
+	QUIC_CLIENT=$(call SHELL_QUOTE,$(TEST_BIN)/quic_client_test) \
 	$(SHELL) \
 	$(QUIC_DIR)/${1}.sh
 
-$(QUIC_OUTPUT)/${1}.receipt: $(QUIC_DIR)/${1}.sh $(QUIC_DIR)/common.sh $(TEST_BIN_DIR)/radclient | $(QUIC_OUTPUT) build.raddb
+$(QUIC_OUTPUT)/${1}.receipt: $(QUIC_DIR)/${1}.sh $(QUIC_DIR)/common.sh $(QUIC_DIR)/radiusd.conf $(TEST_BIN_DIR)/radclient $(TEST_BIN_DIR)/radiusd $(TEST_BIN_DIR)/quic_client_test | $(QUIC_OUTPUT) build.raddb
 	@echo "RADIUS-QUIC-TEST ${1}"
 	$${Q}if ! $$(QUIC_CMD.${1}) > $$@.log 2>&1 || ! test -f $$@; then \
 		cat $$@.log; \
@@ -75,6 +82,12 @@ endef
 
 QUIC_RECEIPTS :=
 $(foreach x,$(QUIC_TESTS),$(eval $(call QUIC_TEST_RULE,$x)))
+
+#
+#  radiusd loads proto_radius_quic and rlm_pap at run time, so make cannot see
+#  the dependency on those libraries.
+#
+$(eval $(call TEST_CONFIG_LIBS,$(QUIC_DIR)/radiusd.conf,$(QUIC_RECEIPTS)))
 
 $(BUILD_DIR)/tests/$(TEST): $(QUIC_RECEIPTS)
 
