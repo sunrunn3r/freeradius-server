@@ -10,7 +10,8 @@ endif
 TGT_CATEGORY	:= lib-util
 
 SOURCES	:=		\
-	tls.c
+	tls.c \
+	quic.c
 
 TGT_PREREQS	:= libfreeradius-bio$(L) libfreeradius-tls$(L)
 TGT_LDLIBS	:= $(LIBS) $(OPENSSL_LIBS)
