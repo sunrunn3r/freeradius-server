@@ -40,6 +40,7 @@ RCSID("$Id$")
 #include <openssl/ssl.h>
 #include <freeradius-devel/util/md4.h>
 #endif
+#include <freeradius-devel/radius/quic.h>
 
 #ifdef HAVE_GETOPT_H
 #  include <getopt.h>
@@ -52,6 +53,7 @@ typedef struct request_s request_t;	/* to shut up warnings about mschap.h */
 #include "mschap.h"
 
 #include "radclient.h"
+#include "radclient_quic.h"
 
 #define pair_update_request(_attr, _da) do { \
 		_attr = fr_pair_find_by_da(&request->request_pairs, NULL, _da); \
@@ -89,6 +91,19 @@ static int last_used_id = -1;
 static int fixed_id = -1;
 
 static int ipproto = IPPROTO_UDP;
+static bool use_quic = false;
+
+/*
+ *	RADIUS/QUIC (draft-local-radext-radius-quic).  All requests go over one QUIC connection, and are
+ *	matched to their responses by the RADIUS/1.1 Token.
+ */
+static fr_rb_tree_t *quic_tree = NULL;	//!< Requests waiting for a response, by Token.
+static uint32_t quic_next_token;
+
+static fr_radius_ctx_t const quic_common = {
+	.secure_transport = true,
+	.radius_1_1 = true,
+};
 
 static bool do_coa = false;
 static int coafd;
@@ -177,11 +192,27 @@ static NEVER_RETURNS void usage(void)
 	fprintf(stderr, "  -n <num>                          Send N requests/s\n");
 	fprintf(stderr, "  -o <port>                         Set CoA listening port (defaults to 3799)\n");
 	fprintf(stderr, "  -p <num>                          Send 'num' packets from a file in parallel.\n");
-	fprintf(stderr, "  -P <proto>                        Use proto (tcp or udp) for transport.\n");
+	if (rc_quic_available()) {
+		fprintf(stderr, "  -P <proto>                        Use proto (tcp, udp or quic) for transport.\n");
+		fprintf(stderr, "                                    quic is RADIUS/1.1 over QUIC (experimental), see -T.\n");
+	} else {
+		fprintf(stderr, "  -P <proto>                        Use proto (tcp or udp) for transport.\n");
+	}
 	fprintf(stderr, "  -r <retries>                      If timeout, retry sending the packet 'retries' times.\n");
 	fprintf(stderr, "  -s                                Print out summary information of auth results.\n");
 	fprintf(stderr, "  -S <file>                         read secret from file, not command line.\n");
 	fprintf(stderr, "  -t <timeout>                      Wait 'timeout' seconds before retrying (may be a floating point number).\n");
+	if (rc_quic_available()) {
+		fprintf(stderr, "  -T <item>=<value>                 Set a QUIC item, with '-P quic'.  May be given more than once.\n");
+		fprintf(stderr, "                                    ca_file=<file>           CA certificates to verify the server (required).\n");
+		fprintf(stderr, "                                    ca_path=<dir>            Directory of CA certificates.\n");
+		fprintf(stderr, "                                    certificate_file=<file>  Client certificate chain (PEM).\n");
+		fprintf(stderr, "                                    private_key_file=<file>  Client private key (PEM).  Defaults to\n");
+		fprintf(stderr, "                                                             certificate_file.\n");
+		fprintf(stderr, "                                    private_key_password=<pw> Password for the private key.\n");
+		fprintf(stderr, "                                    server_name=<name>       Name to check in the server certificate.\n");
+		fprintf(stderr, "                                                             Without it, the server IP address is checked.\n");
+	}
 	fprintf(stderr, "  -v                                Show program version information.\n");
 	fprintf(stderr, "  -x                                Debugging mode.\n");
 
@@ -198,6 +229,10 @@ static int _rc_request_free(rc_request_t *request)
 
 	if (do_coa && fr_rb_node_inline_in_tree(&request->node) && !coa_tree->being_freed) {
 		(void) fr_rb_delete_by_inline_node(coa_tree, &request->node);
+	}
+
+	if (quic_tree && fr_rb_node_inline_in_tree(&request->quic_node) && !quic_tree->being_freed) {
+		(void) fr_rb_delete_by_inline_node(quic_tree, &request->quic_node);
 	}
 
 	return 0;
@@ -955,6 +990,17 @@ static void deallocate_id(rc_request_t *request)
 	}
 
 	/*
+	 *	There are no IDs over QUIC.  If the request is still waiting for a response, then reset its
+	 *	stream, so that the server knows we no longer want it.
+	 */
+	if (use_quic) {
+		if (fr_rb_node_inline_in_tree(&request->quic_node)) {
+			(void) fr_rb_delete_by_inline_node(quic_tree, &request->quic_node);
+			rc_quic_cancel(request->token);
+		}
+		request->packet->id = -1;
+	} else
+	/*
 	 *	One more unused RADIUS ID.
 	 */
 	fr_packet_list_id_free(packet_list, request->packet, true);
@@ -966,6 +1012,91 @@ static void deallocate_id(rc_request_t *request)
 	 */
 	if (request->packet->data) TALLOC_FREE(request->packet->data);
 	if (request->reply) fr_packet_free(&request->reply);
+}
+
+static fr_cmp_ret_t quic_request_cmp(void const *one, void const *two)
+{
+	rc_request_t const *a = one, *b = two;
+
+	return CMP(a->token, b->token);
+}
+
+/** The server reset the stream of a request, so it will not answer it
+ *
+ */
+static void quic_stream_reset(uint32_t token, uint64_t error_code)
+{
+	rc_request_t	find = { .token = token };
+	rc_request_t	*request = NULL;
+
+	if ((fr_rb_find((void **) &request, quic_tree, &find) < 0) || !request) return;
+
+	(void) fr_rb_delete_by_inline_node(quic_tree, &request->quic_node);
+
+	switch (error_code) {
+	case FR_RADIUS_QUIC_REQUEST_DISCARDED:
+		REDEBUG("Server discarded the request");
+		break;
+
+	case FR_RADIUS_QUIC_EXCESSIVE_LOAD:
+		REDEBUG("Server is overloaded, and refused the request");
+		break;
+
+	default:
+		REDEBUG("Server reset the request with error code %" PRIu64, error_code);
+		break;
+	}
+
+	deallocate_id(request);
+	if (request->resend == resend_count) request->done = true;
+	stats.lost++;
+}
+
+/** Send a request over QUIC
+ *
+ * @return
+ *	- 1 the request was sent.
+ *	- 0 the server does not allow another stream yet.  Try again later.
+ *	- -1 on error.
+ */
+static int quic_send(rc_request_t *request)
+{
+	static uint8_t		buffer[FR_RADIUS_QUIC_MAX_PACKET_SIZE];
+	fr_radius_packet_ctx_t	packet_ctx = {
+		.common = &quic_common,
+		.token = request->token,
+	};
+	ssize_t			slen;
+	int			ret;
+
+	fr_assert(request->packet->data == NULL);
+
+	/*
+	 *	RADIUS/1.1 packets have no Message-Authenticator.
+	 */
+	fr_pair_delete_by_da(&request->request_pairs, attr_message_authenticator);
+
+	slen = fr_radius_encode(&FR_DBUFF_TMP(buffer, sizeof(buffer)), &request->request_pairs, &packet_ctx,
+				request->packet->code);
+	if (slen < 0) return -1;
+
+	MEM(request->packet->data = talloc_memdup(request->packet, buffer, slen));
+	request->packet->data_len = slen;
+	memcpy(request->packet->vector, request->packet->data + 4, sizeof(request->packet->vector));
+
+	ret = rc_quic_send(request->packet->data, request->packet->data_len);
+	if (ret <= 0) {
+		TALLOC_FREE(request->packet->data);
+		request->packet->data_len = 0;
+		return ret;
+	}
+
+	if (fr_rb_insert(quic_tree, request) != 0) {
+		fr_strerror_const("Token is already in use");
+		return -1;
+	}
+
+	return 1;
 }
 
 /*
@@ -1006,6 +1137,15 @@ static int send_one_packet(rc_request_t *request)
 		request->packet->socket.inet.src_ipaddr.af = server_ipaddr.af;
 		request->packet->socket.inet.src_port = 0;
 
+		/*
+		 *	Over QUIC, the request is matched by its Token, and the ID is always zero.
+		 */
+		if (use_quic) {
+			request->token = quic_next_token++;
+			request->packet->id = 0;
+			request->packet->socket.inet.src_port = client_port;
+			rcode = true;
+		} else
 		rcode = fr_packet_list_id_alloc(packet_list, ipproto, request->packet, NULL);
 		if (!rcode) {
 			int mysockfd;
@@ -1121,14 +1261,15 @@ static int send_one_packet(rc_request_t *request)
 		/*
 		 *	We're not trying later, maybe the packet is done.
 		 */
-		if (request->tries == retries) {
+		if ((request->tries == retries) || use_quic) {
 			fr_assert(request->packet->id >= 0);
 
 			/*
 			 *	Delete the request from the tree of
-			 *	outstanding requests.
+			 *	outstanding requests.  QUIC never retransmits,
+			 *	and deallocate_id() resets the stream.
 			 */
-			fr_packet_list_yank(packet_list, request->packet);
+			if (!use_quic) fr_packet_list_yank(packet_list, request->packet);
 
 			REDEBUG("No reply from server for ID %d socket %d",
 				request->packet->id, request->packet->socket.fd);
@@ -1159,7 +1300,7 @@ static int send_one_packet(rc_request_t *request)
 	 *	prints out that it's sending Message-Authenticator, but oh well.
 	 */
 	vp = fr_pair_find_by_da(&request->request_pairs, NULL, attr_message_authenticator);
-	if (vp && (vp->op == T_OP_CMP_FALSE) && !request->packet->data &&
+	if (vp && (vp->op == T_OP_CMP_FALSE) && !request->packet->data && !use_quic &&
 	    (request->packet->code == FR_RADIUS_CODE_ACCESS_REQUEST)) {
 		fr_pair_delete(&request->request_pairs, vp);
 
@@ -1185,6 +1326,34 @@ static int send_one_packet(rc_request_t *request)
 			REDEBUG("Failed to sign packet for ID %d", request->packet->id);
 			goto error;
 		}
+	}
+
+	if (use_quic) {
+		switch (quic_send(request)) {
+		case 1:
+			break;
+
+		case 0:
+			/*
+			 *	No stream is available.  Send the request again on a later pass.
+			 */
+			RDEBUG2("Waiting for the server to allow another QUIC stream");
+			request->packet->id = -1;
+			request->tries = 0;
+			request->resend--;
+			return 0;
+
+		default:
+			REDEBUG("Failed to send packet over QUIC");
+			goto error;
+		}
+
+		/*
+		 *	Not fr_radius_packet_log(), which says that it adds Message-Authenticator.
+		 */
+		fr_radius_packet_header_log(&default_log, request->packet, false);
+		if (fr_debug_lvl) fr_pair_list_log(&default_log, 4, &request->request_pairs);
+		return 0;
 	}
 
 	/*
@@ -1487,6 +1656,167 @@ static int blast_radius_check(rc_request_t *request, fr_packet_t *reply)
 }
 
 /*
+ *	Check a decoded reply, and update the statistics.
+ */
+static void reply_process(rc_request_t *request)
+{
+	PAIR_LIST_VERIFY(&request->reply_pairs);
+	fr_radius_packet_log(&default_log, request->reply, &request->reply_pairs, true);
+
+	/*
+	 *	Increment counters...
+	 */
+	switch (request->reply->code) {
+	case FR_RADIUS_CODE_ACCESS_ACCEPT:
+	case FR_RADIUS_CODE_ACCOUNTING_RESPONSE:
+	case FR_RADIUS_CODE_COA_ACK:
+	case FR_RADIUS_CODE_DISCONNECT_ACK:
+		stats.accepted++;
+		break;
+
+	case FR_RADIUS_CODE_ACCESS_CHALLENGE:
+		break;
+
+	case FR_RADIUS_CODE_PROTOCOL_ERROR:
+		stats.error++;
+		break;
+	default:
+		stats.rejected++;
+	}
+
+	fr_strerror_clear();	/* Clear strerror buffer */
+
+	/*
+	 *	If we had an expected response code, check to see if the
+	 *	packet matched that.
+	 */
+	if ((request->filter_code != FR_RADIUS_CODE_UNDEFINED) && (request->reply->code != request->filter_code)) {
+		if (FR_RADIUS_PACKET_CODE_VALID(request->reply->code)) {
+			REDEBUG("%s: Expected %s got %s", request->name, fr_radius_packet_name[request->filter_code],
+				fr_radius_packet_name[request->reply->code]);
+		} else {
+			REDEBUG("%s: Expected %u got %u", request->name, request->filter_code,
+				request->reply->code);
+		}
+		stats.failed++;
+	/*
+	 *	Check if the contents of the packet matched the filter
+	 */
+	} else if (fr_pair_list_empty(&request->filter)) {
+		stats.passed++;
+	} else {
+		fr_pair_t const *failed[2];
+
+		fr_pair_list_sort(&request->reply_pairs, fr_pair_cmp_by_da);
+		if (fr_pair_validate(failed, &request->filter, &request->reply_pairs)) {
+			RDEBUG("%s: Response passed filter", request->name);
+			stats.passed++;
+		} else {
+			fr_pair_validate_debug(failed);
+			REDEBUG("%s: Response for failed filter", request->name);
+			stats.failed++;
+		}
+	}
+
+	if (request->resend == resend_count) {
+		request->done = true;
+	}
+}
+
+/*
+ *	Handle one response from the QUIC connection.
+ */
+static int quic_reply(uint8_t const *data, size_t data_len)
+{
+	rc_request_t		find = {}, *request = NULL;
+	size_t			packet_len = data_len;
+	fr_radius_decode_fail_t	reason;
+	fr_radius_packet_ctx_t	packet_ctx;
+
+	/*
+	 *	A response which is not exactly one well-formed packet is a protocol error, which closes the
+	 *	connection.
+	 */
+	if (!fr_radius_ok(data, &packet_len, RADIUS_MAX_ATTRIBUTES, false, true, &reason) ||
+	    (packet_len != data_len)) {
+		ERROR("Received malformed packet over QUIC");
+		return -1;
+	}
+
+	find.token = fr_nbo_to_uint32(data + 4);
+	if ((fr_rb_find((void **) &request, quic_tree, &find) < 0) || !request) {
+		ERROR("Received reply to request we did not send. (token=0x%08x)", find.token);
+		return 0;
+	}
+
+	(void) fr_rb_delete_by_inline_node(quic_tree, &request->quic_node);
+
+	if (print_filename) {
+		RDEBUG("%s response code %u", request->files->packets, data[0]);
+	}
+
+	deallocate_id(request);
+
+	MEM(request->reply = fr_packet_alloc(request, false));
+	MEM(request->reply->data = talloc_memdup(request->reply, data, data_len));
+	request->reply->data_len = data_len;
+	request->reply->code = data[0];
+	request->reply->id = data[1];
+	request->reply->socket = request->packet->socket;
+	request->reply->socket.inet.src_ipaddr = request->packet->socket.inet.dst_ipaddr;
+	request->reply->socket.inet.src_port = request->packet->socket.inet.dst_port;
+	request->reply->socket.inet.dst_ipaddr = request->packet->socket.inet.src_ipaddr;
+	request->reply->socket.inet.dst_port = request->packet->socket.inet.src_port;
+
+	/*
+	 *	RADIUS/1.1 packets are not signed.  The decoder checks that the reply code answers the request.
+	 */
+	packet_ctx = (fr_radius_packet_ctx_t) {
+		.common = &quic_common,
+		.code = request->packet->code,
+		.token = request->token,
+	};
+	memcpy(packet_ctx.vector, request->packet->vector, sizeof(packet_ctx.vector));
+
+	if (fr_radius_decode(request, &request->reply_pairs, request->reply->data, request->reply->data_len,
+			     &packet_ctx) < 0) {
+		REDEBUG("Reply decode failed");
+		stats.lost++;
+		if (request->resend == resend_count) request->done = true;
+		goto done;
+	}
+
+	reply_process(request);
+
+done:
+	fr_packet_free(&request->reply);
+	return 0;
+}
+
+/*
+ *	Receive any responses from the QUIC connection, waiting for at most `wait_time`.
+ */
+static int quic_recv(fr_time_delta_t wait_time)
+{
+	if (rc_quic_recv(wait_time) < 0) {
+		ERROR("QUIC connection failed");
+		rc_quic_close();
+		fr_exit_now(1);
+	}
+
+	return 0;
+}
+
+/*
+ *	How many requests are waiting for a response.
+ */
+static uint32_t outstanding(void)
+{
+	if (use_quic) return fr_rb_num_elements(quic_tree);
+	return fr_packet_list_num_elements(packet_list);
+}
+
+/*
  *	Receive one packet, maybe.
  */
 static int recv_one_packet(fr_time_delta_t wait_time)
@@ -1501,6 +1831,8 @@ static int recv_one_packet(fr_time_delta_t wait_time)
 #ifdef STATIC_ANALYZER
 	if (!secret) fr_exit_now(1);
 #endif
+
+	if (use_quic) return quic_recv(wait_time);
 
 	/* And wait for reply, timing out as necessary */
 	FD_ZERO(&set);
@@ -1628,67 +1960,7 @@ retry:
 		stats.lost++;
 		goto packet_done;
 	}
-	PAIR_LIST_VERIFY(&request->reply_pairs);
-	fr_radius_packet_log(&default_log, request->reply, &request->reply_pairs, true);
-
-	/*
-	 *	Increment counters...
-	 */
-	switch (request->reply->code) {
-	case FR_RADIUS_CODE_ACCESS_ACCEPT:
-	case FR_RADIUS_CODE_ACCOUNTING_RESPONSE:
-	case FR_RADIUS_CODE_COA_ACK:
-	case FR_RADIUS_CODE_DISCONNECT_ACK:
-		stats.accepted++;
-		break;
-
-	case FR_RADIUS_CODE_ACCESS_CHALLENGE:
-		break;
-
-	case FR_RADIUS_CODE_PROTOCOL_ERROR:
-		stats.error++;
-		break;
-	default:
-		stats.rejected++;
-	}
-
-	fr_strerror_clear();	/* Clear strerror buffer */
-
-	/*
-	 *	If we had an expected response code, check to see if the
-	 *	packet matched that.
-	 */
-	if ((request->filter_code != FR_RADIUS_CODE_UNDEFINED) && (request->reply->code != request->filter_code)) {
-		if (FR_RADIUS_PACKET_CODE_VALID(request->reply->code)) {
-			REDEBUG("%s: Expected %s got %s", request->name, fr_radius_packet_name[request->filter_code],
-				fr_radius_packet_name[request->reply->code]);
-		} else {
-			REDEBUG("%s: Expected %u got %u", request->name, request->filter_code,
-				request->reply->code);
-		}
-		stats.failed++;
-	/*
-	 *	Check if the contents of the packet matched the filter
-	 */
-	} else if (fr_pair_list_empty(&request->filter)) {
-		stats.passed++;
-	} else {
-		fr_pair_t const *failed[2];
-
-		fr_pair_list_sort(&request->reply_pairs, fr_pair_cmp_by_da);
-		if (fr_pair_validate(failed, &request->filter, &request->reply_pairs)) {
-			RDEBUG("%s: Response passed filter", request->name);
-			stats.passed++;
-		} else {
-			fr_pair_validate_debug(failed);
-			REDEBUG("%s: Response for failed filter", request->name);
-			stats.failed++;
-		}
-	}
-
-	if (request->resend == resend_count) {
-		request->done = true;
-	}
+	reply_process(request);
 
 packet_done:
 	fr_packet_free(&request->reply);
@@ -1754,7 +2026,7 @@ int main(int argc, char **argv)
 	default_log.fd = STDOUT_FILENO;
 	default_log.print_level = false;
 
-	while ((c = getopt(argc, argv, "46bc:A:C:d:D:e:f:Fhi:n:o:p:P:r:sS:t:vx")) != -1) switch (c) {
+	while ((c = getopt(argc, argv, "46bc:A:C:d:D:e:f:Fhi:n:o:p:P:r:sS:t:T:vx")) != -1) switch (c) {
 		case '4':
 			force_af = AF_INET;
 			break;
@@ -1912,6 +2184,9 @@ int main(int argc, char **argv)
 				ipproto = IPPROTO_TCP;
 			} else if (!strcmp(optarg, "udp")) {
 				ipproto = IPPROTO_UDP;
+			} else if (!strcmp(optarg, "quic") && rc_quic_available()) {
+				ipproto = IPPROTO_UDP;
+				use_quic = true;
 			} else {
 				usage();
 			}
@@ -1964,6 +2239,13 @@ int main(int argc, char **argv)
 			}
 			break;
 
+		case 'T':
+			if (rc_quic_option(optarg) < 0) {
+				fr_perror("radclient");
+				fr_exit_now(EXIT_FAILURE);
+			}
+			break;
+
 		case 'v':
 			fr_debug_lvl = 1;
 			DEBUG("%s", radclient_version);
@@ -1989,6 +2271,26 @@ int main(int argc, char **argv)
 		WARN("Ignoring the source port %u in '-C', which is not supported with '-P tcp'.  "
 		     "Use '-C <client_ip>' to set only the source address", client_port);
 		client_port = 0;
+	}
+
+	if (use_quic) {
+		if (rc_quic_check() < 0) {
+			fr_perror("radclient");
+			fr_exit_now(EXIT_FAILURE);
+		}
+
+		if (fixed_id >= 0) {
+			WARN("Ignoring '-i', as RADIUS/1.1 over QUIC does not use IDs");
+			fixed_id = last_used_id = -1;
+		}
+
+		/*
+		 *	RADIUS/1.1 has no shared secret, so it may be left out.
+		 */
+		if (!secret && (argc == 3)) secret = talloc_strdup(NULL, "radius/1.1");
+	} else if (rc_quic_configured()) {
+		ERROR("'-T' can only be used with '-P quic'");
+		fr_exit_now(EXIT_FAILURE);
 	}
 
 	if ((argc < 3) || ((secret == NULL) && (argc < 4))) {
@@ -2038,6 +2340,14 @@ int main(int argc, char **argv)
 
 		MEM(coa_tree = fr_rb_inline_talloc_alloc(NULL, rc_request_t, node, request_cmp, NULL));
 	}
+
+	/*
+	 *	The server would send CoA over QUIC on a server-initiated stream, which we do not negotiate.
+	 */
+	if (do_coa && use_quic) {
+		ERROR("CoA replies in '-f' cannot be used with '-P quic'");
+		fr_exit_now(1);
+	}
 	packet_global_init();
 
 	fr_strerror_clear();	/* Clear the error buffer */
@@ -2074,6 +2384,11 @@ int main(int argc, char **argv)
 		}
 
 		/*
+		 *	RADIUS/QUIC uses one port for all packet types.
+		 */
+		if (use_quic && !server_port) server_port = FR_RADIUS_QUIC_PORT;
+
+		/*
 		 *	Work backwards from the port to determine the packet type
 		 */
 		if (packet_code == FR_RADIUS_CODE_UNDEFINED) packet_code = radclient_get_code(server_port);
@@ -2086,6 +2401,8 @@ int main(int argc, char **argv)
 	if (argv[3]) {
 		talloc_free(secret);
 		secret = talloc_strdup(NULL, argv[3]);
+
+		if (use_quic) DEBUG("RADIUS/1.1 over QUIC does not use a shared secret.  The secret is ignored");
 	}
 
 	/*
@@ -2139,6 +2456,21 @@ int main(int argc, char **argv)
 
 	if (client_port == 0) client_port = request->packet->socket.inet.src_port;
 
+	if (use_quic) {
+		MEM(quic_tree = fr_rb_inline_talloc_alloc(NULL, rc_request_t, quic_node, quic_request_cmp, NULL));
+
+		/*
+		 *	The Token only has to be unique among the requests in progress on the connection.
+		 */
+		quic_next_token = fr_rand();
+
+		if (rc_quic_connect(&client_ipaddr, &client_port, &server_ipaddr, server_port,
+				    timeout, quic_reply, quic_stream_reset) < 0) {
+			fr_perror("radclient: Failed connecting to the server over QUIC");
+			fr_exit_now(1);
+		}
+		DEBUG("QUIC connection open");
+	} else
 	if (ipproto == IPPROTO_TCP) {
 		sockfd = fr_socket_client_tcp(NULL, &client_ipaddr, &server_ipaddr, server_port, false);
 		if (sockfd < 0) {
@@ -2172,11 +2504,13 @@ int main(int argc, char **argv)
 		}
 	}
 
-	MEM(packet_list = fr_packet_list_create(1));
-	if (!fr_packet_list_socket_add(packet_list, sockfd, ipproto, &server_ipaddr,
-				       server_port, NULL)) {
-		fr_perror("Failed adding socket");
-		fr_exit_now(1);
+	if (!use_quic) {
+		MEM(packet_list = fr_packet_list_create(1));
+		if (!fr_packet_list_socket_add(packet_list, sockfd, ipproto, &server_ipaddr,
+					       server_port, NULL)) {
+			fr_perror("Failed adding socket");
+			fr_exit_now(1);
+		}
 	}
 
 	/*
@@ -2187,6 +2521,17 @@ int main(int argc, char **argv)
 		this->packet->socket.inet.src_ipaddr = client_ipaddr;
 		this->packet->socket.inet.src_port = client_port;
 		if (radclient_sane(this) != 0) {
+			fr_exit_now(1);
+		}
+
+		/*
+		 *	All requests go over the one QUIC connection.
+		 */
+		if (use_quic &&
+		    ((fr_ipaddr_cmp(&this->packet->socket.inet.dst_ipaddr, &server_ipaddr) != 0) ||
+		     (this->packet->socket.inet.dst_port != server_port))) {
+			ERROR("Request %" PRIu64 " in file %s has a different destination.  With '-P quic', all "
+			      "requests must go to the server on the command line", this->num, this->files->packets);
 			fr_exit_now(1);
 		}
 	}
@@ -2317,7 +2662,7 @@ int main(int argc, char **argv)
 		/*
 		 *	Still have outstanding requests.
 		 */
-		if (fr_packet_list_num_elements(packet_list) > 0) {
+		if (outstanding() > 0) {
 			done = false;
 		} else {
 			sleep_time = fr_time_delta_wrap(0);
@@ -2335,7 +2680,12 @@ int main(int argc, char **argv)
 		}
 	} while (!done);
 
-	fr_packet_list_free(packet_list);
+	if (packet_list) fr_packet_list_free(packet_list);
+
+	if (use_quic) {
+		rc_quic_close();
+		TALLOC_FREE(quic_tree);
+	}
 
 	rc_request_list_talloc_free(&rc_request_list);
 

@@ -98,8 +98,17 @@ encrypted before the packet is sent to the server.
   RADIUS server.
 
 *-P proto*::
-  Use _proto_ transport protocol ("tcp" or "udp"). Only available if
+  Use _proto_ transport protocol ("tcp", "udp" or "quic"). Only available if
   FreeRADIUS is compiled with TCP transport support.
++
+"quic" is the experimental RADIUS/1.1 over QUIC transport
+(draft-local-radext-radius-quic), and needs OpenSSL 4.0 or later. All
+requests go over one QUIC connection to port 2084 by default, and are
+matched to their responses by the RADIUS/1.1 Token. There is no shared
+secret, so the _secret_ argument may be left out, and is ignored if it is
+given. Requests are never retransmitted over QUIC: a request which has no
+response after _timeout_ seconds is lost, whatever the _-r_ option is.
+The server certificate is always verified, see _-T_.
 
 *-q*::
   Go to quiet mode, and do not print out anything.
@@ -119,6 +128,23 @@ encrypted before the packet is sent to the server.
 *-t timeout*::
   Wait _timeout_ seconds before deciding that the NAS has not responded
   to a request, and re-sending the packet. The default timeout is 3.
+
+*-T item=value*::
+  Set a QUIC item, with _-P quic_. This option may be given more than
+  once. The items have the same names as in the "tls" and "quic"
+  sections of the "radius" module.
++
+* _ca_file=<file>_ - CA certificates which the server certificate must
+  chain to. Either _ca_file_ or _ca_path_ is required. The system CAs
+  are not trusted.
+* _ca_path=<dir>_ - Directory of CA certificates.
+* _certificate_file=<file>_ - Client certificate chain, in PEM format.
+* _private_key_file=<file>_ - Client private key, in PEM format.
+  Defaults to _certificate_file_.
+* _private_key_password=<password>_ - Password for an encrypted private key.
+* _server_name=<name>_ - Name which is sent as SNI, and which must be in
+  the server certificate. Without it, the server certificate must
+  contain the IP address of the server.
 
 *-v*::
   Print out version information.

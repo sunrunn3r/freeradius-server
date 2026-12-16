@@ -84,6 +84,9 @@ struct rc_request {
 	rc_request_t		*coa;			//!< CoA filter and reply
 	fr_rb_node_t		node;			//!< rbtree node data for CoA
 
+	uint32_t		token;			//!< RADIUS/1.1 Token, for RADIUS/QUIC.
+	fr_rb_node_t		quic_node;		//!< Entry in the tree of requests sent over QUIC.
+
 	fr_pair_t		*password;		//!< Password.Cleartext
 	fr_time_t		timestamp;
 
