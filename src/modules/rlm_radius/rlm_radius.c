@@ -132,12 +132,27 @@ static conf_parser_t const radius_tls_config[] = {
 };
 #endif
 
+#ifdef WITH_TLS
+/*
+ *	The `quic` subsection of the `udp` section.  Its presence selects RADIUS/QUIC instead of RADIUS/DTLS, see
+ *	mod_instantiate().
+ */
+static conf_parser_t const quic_config[] = {
+	{ FR_CONF_OFFSET("server_name", rlm_radius_t, quic_server_name) },
+	{ FR_CONF_OFFSET("idle_timeout", rlm_radius_t, quic_idle_timeout), .dflt = "600" },
+
+	CONF_PARSER_TERMINATOR
+};
+#endif
+
 static conf_parser_t const udp_config[] = {
 	{ FR_CONF_OFFSET_FLAGS("secret", CONF_FLAG_SECRET, rlm_radius_t, secret) },
 
 #ifdef WITH_TLS
 	{ FR_CONF_SUBSECTION_ALLOC("tls", CONF_FLAG_OK_MISSING, rlm_radius_t, tls_conf, radius_tls_config),
 	  .subcs_type = "fr_tls_conf_t" },
+
+	{ FR_CONF_POINTER("quic", 0, CONF_FLAG_SUBSECTION | CONF_FLAG_OPTIONAL, NULL), .subcs = (void const *) quic_config },
 #endif
 
 	CONF_PARSER_TERMINATOR
@@ -775,6 +790,71 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 
 #ifdef WITH_TLS
 	/*
+	 *	A "quic" section in the "udp" section selects RADIUS/QUIC.  It uses the "tls" section of the "udp"
+	 *	section for the certificates, but it is not DTLS.
+	 */
+	{
+		CONF_SECTION *udp_cs = cf_section_find(conf, "udp", NULL);
+
+		inst->quic = (udp_cs && cf_section_find(udp_cs, "quic", NULL));
+	}
+
+	if (inst->quic) {
+#ifndef WITH_TLS_QUIC
+		cf_log_err(conf, "RADIUS/QUIC requires OpenSSL 4.0 or later");
+		return -1;
+#else
+		{
+			char const *version = fr_openssl_quic_stream_leak(OpenSSL_version_num());
+
+			if (version) {
+				cf_log_warn(conf, "%s keeps every finished QUIC stream until its connection closes, "
+					    "so memory use grows with each request.  Use OpenSSL 4.0.4, 4.1.1 or "
+					    "later", version);
+			}
+		}
+
+		if ((inst->mode != RLM_RADIUS_MODE_PROXY) && (inst->mode != RLM_RADIUS_MODE_CLIENT)) {
+			cf_log_err(conf, "The 'quic' section can only be used with 'mode = proxy' or 'mode = client'");
+			return -1;
+		}
+
+		if (inst->fd_config.socket_type != SOCK_DGRAM) {
+			cf_log_err(conf, "The 'quic' section can only be used with 'transport = udp'");
+			return -1;
+		}
+
+		if (!inst->tls_conf) {
+			cf_log_err(conf, "RADIUS/QUIC requires a 'tls' section in the 'udp' section");
+			return -1;
+		}
+
+		/*
+		 *	Without a name, the bio checks that the server certificate contains the IP address of the
+		 *	server.
+		 */
+		if (!inst->quic_server_name) {
+			cf_log_debug(conf, "No 'quic.server_name' is set.  The server certificate must contain the "
+				     "IP address of the server");
+		}
+
+		FR_TIME_DELTA_BOUND_CHECK("quic.idle_timeout", inst->quic_idle_timeout, >=, fr_time_delta_from_sec(10));
+		FR_TIME_DELTA_BOUND_CHECK("quic.idle_timeout", inst->quic_idle_timeout, <=, fr_time_delta_from_sec(86400));
+
+		/*
+		 *	RADIUS/QUIC is always RADIUS/1.1, which has no shared secret.  The encoder still wants one.
+		 */
+		if (!inst->fd_config.dst_port) inst->fd_config.dst_port = FR_RADIUS_QUIC_PORT;
+
+		if (!inst->secret) {
+			MEM(inst->secret = talloc_strdup(inst, "radius/1.1"));
+		} else {
+			cf_log_warn(conf, "RADIUS/QUIC does not use a shared secret.  The 'secret' is ignored");
+		}
+#endif
+	} else
+
+	/*
 	 *	TLS and DTLS need a connected socket, and a trunk to manage the connections.  The dynamic proxy
 	 *	allocates a trunk of connected sockets for each destination, so it can also use TLS and DTLS.
 	 */
@@ -1270,13 +1350,13 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 
 	/*
 	 *	When we proxy, we don't retransmit. We do send dups if the NAS retransmits.	 
-	 *	When we use a stream socket, we don't retransmit either.
+	 *	When we use a stream socket or QUIC, we don't retransmit either.
 	 *	In both cases we fail at `max_rtx_duration`.
 	 *
 	 *	This behavior is enforced at run-time by simply setting mrc=1 when the module starts up.
 	 */
 	if ((inst->mode == RLM_RADIUS_MODE_PROXY) || (inst->mode == RLM_RADIUS_MODE_XLAT_PROXY) ||
-	    (inst->fd_config.socket_type == SOCK_STREAM)) {
+	    (inst->fd_config.socket_type == SOCK_STREAM) || inst->quic) {
 		for (i = 0; i < FR_RADIUS_CODE_MAX; i++) {
 			if (i == FR_RADIUS_CODE_STATUS_SERVER) continue;
 
