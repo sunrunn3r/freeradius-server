@@ -298,6 +298,8 @@ static int mod_decode(void const *instance, request_t *request, uint8_t *const d
 	pctx->common = (fr_radius_ctx_t) {
 		.secret = client->secret,
 		.secret_length = talloc_strlen(client->secret),
+		.secure_transport = inst->radius_1_1,
+		.radius_1_1 = inst->radius_1_1,
 		.verify = client->active,
 		.tunnel_password_zeros = inst->tunnel_password_zeros,
 		.require_message_authenticator = (require_message_authenticator == FR_RADIUS_REQUIRE_MA_YES),
@@ -355,6 +357,7 @@ static int mod_decode(void const *instance, request_t *request, uint8_t *const d
 	 */
 	if ((request->packet->code == FR_RADIUS_CODE_ACCESS_REQUEST) &&
 	    client->active &&
+	    !inst->radius_1_1 &&	/* RADIUS/1.1 has no Message-Authenticator, and is not vulnerable */
 	    !client->blastradius_complaint &&
 	    (require_message_authenticator != FR_RADIUS_REQUIRE_MA_YES)) {
 		bool has_ma = (fr_pair_find_by_da(&request->request_pairs, NULL, attr_message_authenticator) != NULL);
@@ -815,6 +818,19 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 	 *	common instantiation function.
 	 */
 	if (module_instantiate(inst->io.submodule) < 0) return -1;
+
+	/*
+	 *	Some transports, e.g. QUIC, always carry RADIUS/1.1.
+	 */
+	{
+		fr_app_io_t const *app_io = (fr_app_io_t const *) inst->io.submodule->exported;
+
+		if (app_io->private) {
+			proto_radius_transport_t const *transport = app_io->private;
+
+			inst->radius_1_1 = transport->radius_1_1;
+		}
+	}
 
 	/*
 	 *	Instantiate the master io submodule
