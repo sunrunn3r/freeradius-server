@@ -39,6 +39,11 @@ typedef struct {
 	size_t				default_message_size;	//!< Usually maximum message size
 	size_t				default_reply_size;	//!< same for replies
 	bool				track_duplicates;	//!< track duplicate packets
+	bool				track_any_address;	//!< track_compare() alone decides which packets are
+								///< duplicates, and the src/dst address and port are
+								///< not compared.  For transports where a client may
+								///< resend a request from another port, e.g. on a new
+								///< QUIC connection.
 
 	fr_io_open_t			open;		//!< Open a new socket for listening, or accept/connect a new
 							//!< connection.
