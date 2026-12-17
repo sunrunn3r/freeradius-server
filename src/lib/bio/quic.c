@@ -184,8 +184,10 @@ static void fr_bio_quic_stream_reset(fr_bio_quic_t *my, fr_bio_quic_stream_t *s,
 		SSL_STREAM_RESET_ARGS	args = { .quic_error_code = error_code };
 
 		/*
-		 *	We have already ended our side of the stream with FIN, so the reset only tells the server
-		 *	to stop.  It fails harmlessly when the server has already seen everything which we sent.
+		 *	Once we have sent the FIN, OpenSSL refuses to reset our side of the stream, and the reset
+		 *	fails harmlessly.  Freeing the stream then sends STOP_SENDING, which tells the server that
+		 *	we will not read the response.  OpenSSL always sends STOP_SENDING with error code 0, and
+		 *	has no way to send it with `error_code`.
 		 */
 		fr_tls_log_clear();
 		(void) SSL_stream_reset(s->ssl, &args, sizeof(args));
