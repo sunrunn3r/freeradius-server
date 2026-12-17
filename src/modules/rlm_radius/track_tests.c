@@ -322,6 +322,60 @@ static void test_id_mode(void)
 	talloc_free(tt);
 }
 
+/*
+ *	A request which is sent again on a new connection keeps its Token.
+ */
+static void test_token_set(void)
+{
+	radius_track_t		*tt = token_table(0, 100);
+	radius_track_entry_t	*a = NULL, *b = NULL, *c = NULL, *d = NULL;
+
+	TEST_CASE("An entry takes a Token which the counter has not reached");
+	RESERVE_OR_RETURN(tt, a);
+	TEST_CHECK(a->token == 100);
+	TEST_CHECK(radius_track_entry_token_set(a, 102) == 0);
+	TEST_CHECK(a->token == 102);
+	TEST_CHECK(token_find(tt, 102) == a);
+	TEST_CHECK(token_find(tt, 100) == NULL);
+
+	TEST_CASE("Setting the Token which the entry has does nothing");
+	TEST_CHECK(radius_track_entry_token_set(a, 102) == 0);
+	TEST_CHECK(token_find(tt, 102) == a);
+
+	TEST_CASE("The counter skips the Token which is in use");
+	RESERVE_OR_RETURN(tt, b);
+	RESERVE_OR_RETURN(tt, c);
+	TEST_CHECK(b->token == 101);
+	TEST_CHECK(c->token == 103);
+	TEST_CHECK(token_find(tt, 101) == b);
+	TEST_CHECK(token_find(tt, 103) == c);
+
+	TEST_CASE("A Token which another entry has is refused, and the entry keeps its own");
+	TEST_CHECK(radius_track_entry_token_set(c, 101) < 0);
+	TEST_CHECK(c->token == 103);
+	TEST_CHECK(token_find(tt, 101) == b);
+	TEST_CHECK(token_find(tt, 103) == c);
+
+	TEST_CASE("A released Token can be taken again");
+	radius_track_entry_release(&b);
+	TEST_CHECK(radius_track_entry_token_set(c, 101) == 0);
+	TEST_CHECK(token_find(tt, 101) == c);
+	TEST_CHECK(token_find(tt, 103) == NULL);
+
+	TEST_CASE("A Token in use in the previous epoch is refused");
+	tt->epoch = 1;
+	RESERVE_OR_RETURN(tt, d);
+	TEST_CHECK(radius_track_entry_token_set(d, 101) < 0);
+	TEST_CHECK(radius_track_entry_token_set(d, 500) == 0);
+	TEST_CHECK(d->epoch == 1);
+	TEST_CHECK(token_find(tt, 500) == d);
+
+	radius_track_entry_release(&a);
+	radius_track_entry_release(&c);
+	radius_track_entry_release(&d);
+	talloc_free(tt);
+}
+
 TEST_LIST = {
 	{ "token_find",			test_token_find },
 	{ "token_release",		test_token_release },
@@ -331,6 +385,7 @@ TEST_LIST = {
 	{ "binding",			test_binding },
 	{ "update",			test_update },
 	{ "id_mode",			test_id_mode },
+	{ "token_set",			test_token_set },
 
 	TEST_TERMINATOR
 };

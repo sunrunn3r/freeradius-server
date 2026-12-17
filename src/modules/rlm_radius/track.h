@@ -126,5 +126,7 @@ int			radius_track_entry_release(radius_track_entry_t **te) CC_HINT(nonnull);
 int			radius_track_entry_update(radius_track_entry_t *te,
 						  uint8_t const *vector) CC_HINT(nonnull);
 
+int			radius_track_entry_token_set(radius_track_entry_t *te, uint32_t token) CC_HINT(nonnull);
+
 radius_track_entry_t	*radius_track_entry_find(radius_track_t *tt, uint8_t packet_id,
 						 uint8_t const *vector) CC_HINT(nonnull(1));
