@@ -1060,6 +1060,20 @@ SSL_CTX *fr_tls_ctx_alloc_quic(fr_tls_conf_t const *conf, bool client)
 	}
 #endif
 
+	/*
+	 *	The TLS virtual server runs "verify certificate" and the session sections from OpenSSL
+	 *	callbacks which pause the handshake, and resume it when the section finishes.  A QUIC
+	 *	handshake runs inside OpenSSL's event processing for all of the connections, and can't be
+	 *	paused that way, so we install no such callbacks.  Refuse the virtual server, rather than
+	 *	silently skipping the certificate checks which it was configured to do.
+	 */
+	if (conf->virtual_server) {
+		ERROR("QUIC does not run the TLS 'virtual_server' %s, so it cannot run \"verify certificate\" "
+		      "or the session sections.  Remove 'virtual_server' from the 'tls' section",
+		      cf_section_name2(conf->virtual_server));
+		return NULL;
+	}
+
 	if (conf->tls_max_version > (float) 0.0 && conf->tls_max_version < (float) 1.3) {
 		ERROR("QUIC requires TLS 1.3, but tls_max_version is %f", (double) conf->tls_max_version);
 		return NULL;
