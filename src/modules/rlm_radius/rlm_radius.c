@@ -140,6 +140,7 @@ static conf_parser_t const radius_tls_config[] = {
 static conf_parser_t const quic_config[] = {
 	{ FR_CONF_OFFSET("server_name", rlm_radius_t, quic_server_name) },
 	{ FR_CONF_OFFSET("idle_timeout", rlm_radius_t, quic_idle_timeout), .dflt = "600" },
+	{ FR_CONF_OFFSET("watchdog", rlm_radius_t, quic_watchdog), .dflt = "5" },
 	{ FR_CONF_OFFSET("multiplex", rlm_radius_t, quic_multiplex), .dflt = "auto" },
 
 	CONF_PARSER_TERMINATOR
@@ -850,6 +851,11 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 
 		FR_TIME_DELTA_BOUND_CHECK("quic.idle_timeout", inst->quic_idle_timeout, >=, fr_time_delta_from_sec(10));
 		FR_TIME_DELTA_BOUND_CHECK("quic.idle_timeout", inst->quic_idle_timeout, <=, fr_time_delta_from_sec(86400));
+
+		if (fr_time_delta_ispos(inst->quic_watchdog)) {
+			FR_TIME_DELTA_BOUND_CHECK("quic.watchdog", inst->quic_watchdog, >=, fr_time_delta_from_sec(1));
+			FR_TIME_DELTA_BOUND_CHECK("quic.watchdog", inst->quic_watchdog, <=, fr_time_delta_from_sec(600));
+		}
 
 		inst->quic_stream_mode = fr_table_value_by_str(quic_multiplex_names, inst->quic_multiplex, -1);
 		if (inst->quic_stream_mode < 0) {

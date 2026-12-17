@@ -125,6 +125,10 @@ typedef struct bio_handle_s {
 	unlang_t const		*instruction;		//!< Instruction which triggered the start of the zombie period.
 
 	bool			status_checking;       	//!< whether we're doing status checks
+
+	fr_timer_t		*watchdog_ev;		//!< RADIUS/QUIC watchdog, see quic_watchdog_arm().
+	bool			watchdog_probe;		//!< The status check is a watchdog probe, and the
+							///< connection is not zombie.
 	bio_request_t		*status_u;		//!< for sending status check packets
 	request_t		*status_request;
 
@@ -2359,6 +2363,18 @@ static void status_check_timeout(UNUSED fr_timer_list_t *tl, fr_time_t now, void
 	}
 
 	/*
+	 *	QUIC delivers the probe reliably, and the server answers Status-Server at once, however busy it
+	 *	is.  So one probe without a reply is enough to say that the connection is dead.  The
+	 *	reconnection moves its requests to another connection.
+	 */
+	if (h->watchdog_probe) {
+		WARN("%s - No reply to the status check, marking connection %s as dead",
+		     h->ctx.module_name, h->ctx.fd_info->name);
+		trunk_connection_signal_reconnect(tconn, CONNECTION_FAILED);
+		return;
+	}
+
+	/*
 	 *	We are only interested in contiguous, good, replies.
 	 */
 	u->num_replies = 0;
@@ -2410,6 +2426,73 @@ static void status_check_enqueue(trunk_connection_t *tconn, bio_handle_t *h, boo
 	if (fr_timer_at(h, h->tl, &u->ev, u->retry.next, false, status_check_timeout, tconn) < 0) {
 		trunk_connection_signal_reconnect(tconn, CONNECTION_FAILED);
 	}
+}
+
+static void quic_watchdog_timeout(fr_timer_list_t *tl, fr_time_t now, void *uctx);
+
+/** Start the RADIUS/QUIC watchdog, unless it is already running
+ *
+ * A QUIC connection whose server has gone away looks open until the QUIC idle timeout, as the server
+ * acknowledged the requests before it went.  A server which has restarted does not know the connection, and
+ * can't reset it.  Meanwhile, the requests on the connection get no replies, and new requests sent on it are
+ * lost.
+ *
+ * So when the module has `status_check`, and a connection has requests waiting, but has received nothing
+ * for `quic.watchdog`, we send a status check on it.  The server answers it at once, however long the
+ * requests take.  If no reply arrives, the connection is dead, and its requests move to a new one.
+ *
+ * Unlike a zombie connection, the connection stays active while the probe is in progress.
+ */
+static void quic_watchdog_arm(bio_handle_t *h, trunk_connection_t *tconn, fr_time_t when)
+{
+	rlm_radius_t const *inst = h->ctx.inst;
+
+	if (!inst->quic || !inst->status_check || !fr_time_delta_ispos(inst->quic_watchdog)) return;
+
+	if (fr_timer_armed(h->watchdog_ev)) return;
+
+	if (fr_timer_at(h, h->tl, &h->watchdog_ev, fr_time_add(when, inst->quic_watchdog), false,
+			quic_watchdog_timeout, tconn) < 0) {
+		ERROR("%s - Failed inserting watchdog timer for connection %s", h->ctx.module_name,
+		      h->ctx.fd_info->name);
+		trunk_connection_signal_reconnect(tconn, CONNECTION_FAILED);
+	}
+}
+
+/** Probe a RADIUS/QUIC connection which has received nothing for `quic.watchdog`
+ *
+ */
+static void quic_watchdog_timeout(UNUSED fr_timer_list_t *tl, fr_time_t now, void *uctx)
+{
+	trunk_connection_t	*tconn = talloc_get_type_abort(uctx, trunk_connection_t);
+	bio_handle_t		*h = talloc_get_type_abort(tconn->conn->h, bio_handle_t);
+
+	if (h->ctx.fd_info->state != FR_BIO_FD_STATE_OPEN) return;
+
+	/*
+	 *	The connection is zombie, or a probe is in progress.  The status checks decide.
+	 */
+	if (h->status_checking) return;
+
+	/*
+	 *	Nothing is waiting.  The next request which we send starts the watchdog again.
+	 */
+	if (trunk_request_count_by_connection(tconn, TRUNK_REQUEST_STATE_SENT) == 0) return;
+
+	/*
+	 *	We received something recently, so the connection is alive.
+	 */
+	if (fr_time_gt(fr_time_add(h->last_reply, h->ctx.inst->quic_watchdog), now)) {
+		quic_watchdog_arm(h, tconn, h->last_reply);
+		return;
+	}
+
+	DEBUG("%s - No replies for %pVs with requests waiting, sending a status check on connection %s",
+	      h->ctx.module_name, fr_box_time_delta(h->ctx.inst->quic_watchdog), h->ctx.fd_info->name);
+
+	h->status_checking = true;
+	h->watchdog_probe = true;
+	status_check_enqueue(tconn, h, true);
 }
 
 /** Decide whether a request timeout marks the connection as zombie
@@ -2991,6 +3074,8 @@ do_write:
 		}
 
 		h->last_sent = write_time;
+
+		quic_watchdog_arm(h, treq->tconn, write_time);
 	}
 
 	if (!u->proxied) {
@@ -3167,6 +3252,18 @@ static void status_check_reply(trunk_connection_t *tconn, bio_request_t *u, fr_t
 	 *	@todo - do other negotiation and signaling.
 	 */
 	if (h->buffer[0] == FR_RADIUS_CODE_PROTOCOL_ERROR) protocol_error_reply(u, h);
+
+	/*
+	 *	The watchdog probe was answered, so the connection is alive.  It was never marked inactive.
+	 */
+	if (h->watchdog_probe) {
+		DEBUG("%s - Received a reply to the status check, connection %s is alive",
+		      h->ctx.module_name, h->ctx.fd_info->name);
+		h->watchdog_probe = false;
+		status_check_reset(h, u);
+		quic_watchdog_arm(h, tconn, now);
+		return;
+	}
 
 	if (u->num_replies < inst->num_answers_to_alive) {
 		DEBUG("Received %u / %u replies for status check, on connection - %s",

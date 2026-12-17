@@ -530,6 +530,16 @@ radius {
 		#  The connection uses the smaller of this value and the value of
 		#  the home server.  Allowed values are 10 to 86400 seconds.
 		#
+		#  watchdog:: Only used with a `status_check` section.  When a
+		#  connection has requests waiting, and has received nothing for
+		#  this long, the module sends a Status-Server on it.  The home
+		#  server answers at once, however long the requests take.  If no
+		#  reply arrives within `initial_rtx_time` of the Status-Server
+		#  section, the connection is dead, and the module reconnects.
+		#  Its requests then move to another connection, or fail when
+		#  there is none.  Allowed values are 1 to 600 seconds, or 0 to
+		#  disable the watchdog.  The default is 5 seconds.
+		#
 		#  multiplex:: How requests are put onto streams.
 		#
 		#  [options="header,autowidth"]
@@ -550,11 +560,13 @@ radius {
 		#
 		#  NOTE: OpenSSL does not send QUIC stateless resets.  When a home
 		#  server restarts, a connection to it is only noticed to be dead
-		#  after the idle timeout, unless `status_check` is used.
+		#  after the idle timeout, unless `status_check` is used, so that
+		#  the `watchdog` can find it.
 		#
 ##		quic {
 ##			server_name = "radius.example.com"
 ##			idle_timeout = 600
+##			watchdog = 5
 ##			multiplex = auto
 ##		}
 	}
