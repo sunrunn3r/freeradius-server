@@ -277,6 +277,65 @@ static void test_psk_rejected(void)
 #endif
 }
 
+/** A TLS virtual server is refused
+ *
+ * Its "verify certificate" section would run from a callback which pauses the handshake, which QUIC can't
+ * do.  So the server must refuse it, rather than skip the checks.
+ */
+static void test_virtual_server_rejected(void)
+{
+	fr_tls_conf_t	*conf;
+	CONF_SECTION	*cs;
+
+	quic_pki_init();
+	conf = quic_server_conf_alloc(NULL);
+	cs = cf_section_alloc(conf, NULL, "server", "tls-verify");
+	conf->virtual_server = cs;
+
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true) == NULL);
+
+	talloc_free(conf);
+}
+
+/** No OpenSSL callback can yield
+ *
+ * The QUIC handshakes of all of the connections run inside SSL_handle_events() on the listener, or inside
+ * our own calls on a client connection.  A callback which paused there for an unlang section, or an
+ * OpenSSL async job, would stall every connection, and would run with no request.  So a QUIC SSL_CTX has
+ * no verify callback, no info or OCSP status callback, no session callbacks, and no async mode.
+ */
+static void test_no_yielding_callbacks(void)
+{
+	fr_tls_conf_t	*conf;
+	SSL_CTX		*ssl_ctx;
+	int		client;
+
+	quic_pki_init();
+	conf = quic_server_conf_alloc(NULL);
+
+	for (client = 0; client < 2; client++) {
+		long (*status_cb)(void) = (long (*)(void)) 1;
+
+		ssl_ctx = fr_tls_ctx_alloc_quic(conf, client);
+		TEST_ASSERT(ssl_ctx != NULL);
+
+		TEST_CHECK(SSL_CTX_get_verify_callback(ssl_ctx) == NULL);
+		TEST_CHECK((SSL_CTX_get_verify_mode(ssl_ctx) & SSL_VERIFY_PEER) != 0);
+		TEST_CHECK(SSL_CTX_get_info_callback(ssl_ctx) == NULL);
+		TEST_CHECK((SSL_CTX_get_mode(ssl_ctx) & SSL_MODE_ASYNC) == 0);
+		TEST_CHECK(SSL_CTX_sess_get_new_cb(ssl_ctx) == NULL);
+		TEST_CHECK(SSL_CTX_sess_get_get_cb(ssl_ctx) == NULL);
+		TEST_CHECK(SSL_CTX_get_tlsext_status_cb(ssl_ctx, &status_cb) == 1);
+		TEST_CHECK(status_cb == NULL);
+		TEST_CHECK(SSL_CTX_get_keylog_callback(ssl_ctx) == NULL);
+
+		SSL_CTX_free(ssl_ctx);
+	}
+
+	talloc_free(conf);
+}
+
 /** Cipher suites and groups which OpenSSL does not know are errors
  *
  */
@@ -409,6 +468,8 @@ TEST_LIST = {
 	{ "bad_ca_file",			test_bad_ca_file },
 	{ "tls_max_version",			test_tls_max_version },
 	{ "psk_rejected",			test_psk_rejected },
+	{ "virtual_server_rejected",		test_virtual_server_rejected },
+	{ "no_yielding_callbacks",		test_no_yielding_callbacks },
 	{ "bad_cipher_suites_and_groups",	test_bad_cipher_suites_and_groups },
 	{ "expired_chain",			test_expired_chain },
 	{ "client_ctx",				test_client_ctx },
