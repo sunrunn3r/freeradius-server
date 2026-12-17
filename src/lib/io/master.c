@@ -330,10 +330,13 @@ static fr_cmp_ret_t track_cmp(void const *one, void const *two)
 	fr_assert(!b->client->connection);
 
 	/*
-	 *	Unconnected sockets must check src/dst ip/port.
+	 *	Unconnected sockets must check src/dst ip/port, unless the transport compares the addresses
+	 *	which matter itself.
 	 */
-	ret = address_cmp(a->address, b->address);
-	if (ret != 0) return ret;
+	if (!a->client->inst->app_io->track_any_address) {
+		ret = address_cmp(a->address, b->address);
+		if (ret != 0) return ret;
+	}
 
 	/*
 	 *	Call the per-protocol comparison function.
