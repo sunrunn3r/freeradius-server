@@ -276,6 +276,8 @@ static fr_cmp_ret_t pending_client_cmp(void const *one, void const *two)
 }
 
 
+static void packet_expiry_timer(fr_timer_list_t *tl, fr_time_t now, void *uctx);
+
 static fr_cmp_ret_t address_cmp(void const *one, void const *two)
 {
 	fr_io_address_t const *a = talloc_get_type_abort_const(one, fr_io_address_t);
@@ -2020,6 +2022,13 @@ have_client:
 
 				if (track->do_not_respond) {
 					DEBUG("Ignoring retransmit from client %s - we are not responding to this request", client->radclient->shortname);
+
+					/*
+					 *	fr_io_track_add() stopped the cleanup timer, and no reply
+					 *	will start it again.
+					 */
+					packet_expiry_timer(connection ? connection->el->tl : thread->el->tl,
+							    fr_time_wrap(0), track);
 					return 0;
 				}
 
