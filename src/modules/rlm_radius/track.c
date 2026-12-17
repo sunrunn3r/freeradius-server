@@ -164,10 +164,20 @@ retry:
 	 *	RADIUS/1.1 doesn't store the entries in the id[] array.
 	 */
 	if (tt->radius_1_1) {
-		te->token = tt->current++;
-		te->epoch = tt->epoch;
+		radius_track_entry_t *used;
 
-		if (!tt->current) tt->epoch++;
+		/*
+		 *	radius_track_entry_token_set() may have given an entry a Token which we have not reached
+		 *	yet.  Skip it.
+		 */
+		do {
+			te->token = tt->current++;
+			te->epoch = tt->epoch;
+
+			if (!tt->current) tt->epoch++;
+
+			(void) fr_rb_find((void **) &used, &tt->tree, te);
+		} while (used);
 
 		/*
 		 *	Insert it into the tracking tree.
@@ -197,6 +207,49 @@ retry:
 	tt->num_requests++;
 
 	*te_out = te;
+
+	return 0;
+}
+
+/** Give a RADIUS/1.1 tracking entry a Token which the caller chose
+ *
+ * A request which is sent again on a new connection keeps its Token, so that the server can tell that it is a
+ * copy of the earlier one.
+ *
+ * @param[in] te	The #radius_track_entry_t allocated via #radius_track_entry_reserve.
+ * @param[in] token	The Token which the request had before.
+ * @return
+ *	- 0 on success.
+ *	- -1 if another request on this connection has the Token.  The entry keeps its own Token.
+ */
+int radius_track_entry_token_set(radius_track_entry_t *te, uint32_t token)
+{
+	radius_track_t		*tt = te->tt;
+	radius_track_entry_t	*used;
+
+	if (!tt->radius_1_1) return -1;
+
+	if ((te->epoch == tt->epoch) && (te->token == token)) return 0;
+
+	/*
+	 *	Responses are matched in this epoch and the previous one, so the Token must not be in use in
+	 *	either.
+	 */
+	(void) fr_rb_find((void **) &used, &tt->tree, &(radius_track_entry_t) { .epoch = tt->epoch, .token = token });
+	if (used) return -1;
+
+	if (tt->epoch) {
+		(void) fr_rb_find((void **) &used, &tt->tree,
+				  &(radius_track_entry_t) { .epoch = tt->epoch - 1, .token = token });
+		if (used) return -1;
+	}
+
+	if (!fr_cond_assert(fr_rb_remove(NULL, &tt->tree, te) == 0)) return -1;
+
+	te->epoch = tt->epoch;
+	te->token = token;
+
+	if (!fr_cond_assert(fr_rb_insert(&tt->tree, te) == 0)) return -1;
 
 	return 0;
 }

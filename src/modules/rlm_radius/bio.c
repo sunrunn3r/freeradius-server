@@ -173,6 +173,7 @@ struct bio_request_s {
 	fr_radius_packet_code_t	code;			//!< Packet code.
 	uint8_t			id;			//!< Last ID assigned to this packet.
 	uint32_t		token;			//!< Last Token assigned to this packet.  Only for RADIUS/1.1.
+	bool			token_sent;		//!< The packet was sent with `token`.
 	uint8_t			*packet;		//!< Packet we write to the network.
 	size_t			packet_len;		//!< Length of the packet.
 	size_t			partial;		//!< partially sent data
@@ -2805,7 +2806,19 @@ static void mod_write(request_t *request, trunk_request_t *treq, bio_handle_t *h
 		}
 		fr_assert(u->rr);
 		u->id = u->rr->id;
-		if (h->radius_1_1) u->token = u->rr->token;
+		if (h->radius_1_1) {
+			/*
+			 *	A request which we send again on a new RADIUS/QUIC connection keeps its Token, so
+			 *	that the server can tell that it is a copy, and send us the response to the earlier
+			 *	one.  If another request on this connection has the Token, the server sees a new
+			 *	request.
+			 */
+			if (h->ctx.inst->quic && u->token_sent && !u->status_check) {
+				(void) radius_track_entry_token_set(u->rr, u->token);
+			}
+			u->token = u->rr->token;
+			u->token_sent = true;
+		}
 
 		RDEBUG("Sending %s %s over connection %s",
 		       fr_radius_packet_name[u->code], packet_ident(ident, sizeof(ident), h, u),
