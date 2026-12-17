@@ -40,6 +40,18 @@
  *   child of its stream, and the stream frees its requests first.
  * - When the master frees a tracking entry for a request which got no response, the request is discarded.
  *
+ * Duplicate detection works across streams and connections.  A client which gives up on a request resets
+ * its stream, or loses its connection, and may then send the same request again, with the same Token, on a
+ * new stream or connection.  The master finds the earlier copy by its key: the client's IP address and a
+ * SHA-256 hash of the packet, so the Code, the Token and the contents.  The address and port of the
+ * connection are not part of the key, see track_any_address.  So:
+ *
+ * - The earlier copy keeps on being processed when its stream goes away, and its response is cached.
+ * - mod_track_create() moves the earlier copy's tracking entry to the newest copy.  The master then
+ *   either sends the cached response, which mod_write() sends on the newest copy's stream, or waits for
+ *   the response, which goes there too.  An earlier copy which is still waiting is discarded, as the
+ *   client only resends when it no longer expects a response to it.
+ *
  * Clients are authenticated in two ways.  The TLS handshake requires a client certificate which chains to
  * the configured CA.  After the handshake, the source IP address of the connection must match a configured
  * RADIUS client.  Otherwise the connection is closed with UNKNOWN_CLIENT before any request is read.
@@ -262,15 +274,25 @@ struct proto_radius_quic_conn_s {
 	fr_dlist_t			entry;			//!< In thread->conns.
 };
 
-/** What mod_track_create() gives the master
+/** The key of a tracking entry: the client's address, then a hash of the packet
  *
- * The master compares these with mod_track_compare(), and frees them with the tracking entry.
+ * The master compares keys with mod_track_compare(), and with memcmp() to tell a duplicate from a
+ * conflicting packet.  So a key is an array of bytes, with no padding and no pointers.
+ */
+#define QUIC_TRACK_KEY_ADDR_LEN		(1 + 16 + 4)		//!< family, address, IPv6 scope.
+#define QUIC_TRACK_KEY_LEN		(QUIC_TRACK_KEY_ADDR_LEN + SHA256_DIGEST_LENGTH)
+
+/** Our state for one of the master's tracking entries
+ *
+ * It is a talloc child of the master's fr_io_track_t, so the master frees it with the tracking entry.  The
+ * master only sees the key, which is our only talloc child.  So talloc_parent(key) finds us.
  */
 struct proto_radius_quic_track_s {
-	uint64_t			conn_number;		//!< proto_radius_quic_conn_t number.
-	uint64_t			stream_id;		//!< QUIC stream ID.
-	uint32_t			token;			//!< RADIUS/1.1 Token.
-	proto_radius_quic_request_t	*request;		//!< NULL once the request is answered or gone.
+	proto_radius_quic_thread_t	*thread;		//!< NULL once the listener has gone.
+	uint8_t				*key;			//!< QUIC_TRACK_KEY_LEN bytes, which the master sees.
+	proto_radius_quic_request_t	*request;		//!< The newest copy of the request, which gets the
+								///< response.  NULL once it is answered or gone.
+	fr_rb_node_t			node;			//!< In thread->tracks, while the master has it.
 };
 
 /** The QUIC state of one listener
@@ -300,6 +322,10 @@ struct proto_radius_quic_thread_s {
 
 	proto_radius_quic_request_t	*current;		//!< Returned by the last mod_read(), and not yet
 								///< linked by mod_track_create().
+
+	fr_rb_tree_t			*tracks;		//!< Our state for the master's tracking entries, by
+								///< key, so that a copy of a request finds the
+								///< earlier one.
 
 	bool				pending_send;		//!< We reset, ended or wrote to a stream, or closed
 								///< a connection, since OpenSSL last ran.
@@ -1401,7 +1427,7 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 
 	if (!track->packet) return buffer_len;
 
-	qt = talloc_get_type_abort(UNCONST(uint8_t *, track->packet), proto_radius_quic_track_t);
+	qt = talloc_get_type_abort(talloc_parent(track->packet), proto_radius_quic_track_t);
 
 	/*
 	 *	The request, the stream or the connection has gone away, so the response has nowhere to go.  We
@@ -1503,6 +1529,8 @@ static int _quic_track_free(proto_radius_quic_track_t *qt)
 {
 	proto_radius_quic_request_t *request = qt->request;
 
+	if (qt->thread && fr_rb_node_inline_in_tree(&qt->node)) (void) fr_rb_remove(NULL, qt->thread->tracks, qt);
+
 	if (!request) return 0;
 
 	request->track = NULL;
@@ -1512,12 +1540,58 @@ static int _quic_track_free(proto_radius_quic_track_t *qt)
 	return 0;
 }
 
+static fr_cmp_ret_t quic_track_cmp(void const *one, void const *two)
+{
+	proto_radius_quic_track_t const *a = one;
+	proto_radius_quic_track_t const *b = two;
+	int ret;
+
+	ret = memcmp(a->key, b->key, QUIC_TRACK_KEY_LEN);
+	return CMP(ret, 0);
+}
+
+/** Make the key of a request: the client's address, then a SHA-256 hash of the packet
+ *
+ * The packet has the Code, the Token, and the contents.  A client may send different requests with the
+ * same Token, e.g. on different connections, so the Token alone does not identify a request.
+ */
+static int quic_track_key(uint8_t key[static QUIC_TRACK_KEY_LEN], fr_ipaddr_t const *ipaddr,
+			  uint8_t const *packet, size_t packet_len)
+{
+	unsigned int	digest_len = SHA256_DIGEST_LENGTH;
+
+	memset(key, 0, QUIC_TRACK_KEY_ADDR_LEN);
+	key[0] = (uint8_t) ipaddr->af;
+
+	switch (ipaddr->af) {
+	case AF_INET:
+		memcpy(key + 1, &ipaddr->addr.v4, sizeof(ipaddr->addr.v4));
+		break;
+
+	case AF_INET6:
+		memcpy(key + 1, &ipaddr->addr.v6, sizeof(ipaddr->addr.v6));
+		fr_nbo_from_uint32(key + 1 + 16, ipaddr->scope_id);
+		break;
+
+	default:
+		return -1;
+	}
+
+	if ((EVP_Digest(packet, packet_len, key + QUIC_TRACK_KEY_ADDR_LEN, &digest_len, EVP_sha256(), NULL) != 1) ||
+	    (digest_len != SHA256_DIGEST_LENGTH)) {
+		fr_tls_log_clear();
+		return -1;
+	}
+
+	return 0;
+}
+
 static void *mod_track_create(UNUSED void const *instance, void *thread_instance, UNUSED fr_client_t *client,
 			      fr_io_track_t *track, uint8_t const *packet, size_t packet_len)
 {
 	proto_radius_quic_thread_t	*thread = talloc_get_type_abort(thread_instance, proto_radius_quic_thread_t);
 	proto_radius_quic_request_t	*request = thread->current;
-	proto_radius_quic_track_t	*qt;
+	proto_radius_quic_track_t	*qt, *old;
 
 	/*
 	 *	There should always be a request, as the master calls us right after mod_read().  If not,
@@ -1528,37 +1602,63 @@ static void *mod_track_create(UNUSED void const *instance, void *thread_instance
 	if (!fr_cond_assert(packet_len >= RADIUS_HEADER_LENGTH)) return NULL;
 
 	MEM(qt = talloc_zero(track, proto_radius_quic_track_t));
-	qt->conn_number = request->stream->conn->number;
-	qt->stream_id = request->stream->id;
-	qt->token = fr_nbo_to_uint32(packet + 4);
-	qt->request = request;
+	MEM(qt->key = talloc_array(qt, uint8_t, QUIC_TRACK_KEY_LEN));
+	qt->thread = thread;
 	talloc_set_destructor(qt, _quic_track_free);
 
-	request->track = qt;
+	if (quic_track_key(qt->key, &request->stream->conn->socket.inet.src_ipaddr, packet, packet_len) < 0) {
+		ERROR("proto_radius_quic - Failed hashing request");
+		talloc_free(qt);
+		return NULL;
+	}
+
 	thread->current = NULL;
 
-	return qt;
+	switch (fr_rb_find_or_insert((void **) &old, thread->tracks, qt)) {
+	case 0:
+		qt->request = request;
+		request->track = qt;
+		return qt->key;
+
+	case 1:
+		break;
+
+	default:
+		ERROR("proto_radius_quic - Failed tracking request");
+		talloc_free(qt);
+		return NULL;
+	}
+
+	/*
+	 *	The client sent this request before.  The master will find the earlier tracking entry, and free
+	 *	ours.  The response to the earlier copy, cached or not yet sent, goes to this copy.
+	 */
+	{
+		proto_radius_quic_request_t *earlier = old->request;
+
+		DEBUG2("proto_radius_quic - Request on stream %" PRIu64 " of connection %s is a copy of an "
+		       "earlier one", request->stream->id, request->stream->conn->name);
+
+		if (earlier) {
+			earlier->track = NULL;
+			old->request = NULL;
+			quic_request_discard(earlier, FR_RADIUS_QUIC_REQUEST_DISCARDED);
+		}
+
+		old->request = request;
+		request->track = old;
+	}
+
+	return qt->key;
 }
 
-/** Requests are different if they are on different streams, or have different Tokens
+/** Two requests are copies if their keys are the same
  *
- * A client must not reuse a Token while its request is in progress.  If it does on one stream, the master
- * sees a conflicting packet, and discards the response to the first one.
  */
 static int mod_track_compare(UNUSED void const *instance, UNUSED void *thread_instance, UNUSED fr_client_t *client,
 			     void const *one, void const *two)
 {
-	proto_radius_quic_track_t const *a = one;
-	proto_radius_quic_track_t const *b = two;
-	int ret;
-
-	ret = CMP(a->conn_number, b->conn_number);
-	if (ret != 0) return ret;
-
-	ret = CMP(a->stream_id, b->stream_id);
-	if (ret != 0) return ret;
-
-	return CMP(a->token, b->token);
+	return memcmp(one, two, QUIC_TRACK_KEY_LEN);
 }
 
 static int mod_connection_set(UNUSED fr_listen_instance_t *li, UNUSED fr_io_address_t *connection)
@@ -1595,6 +1695,19 @@ static int _quic_state_free(proto_radius_quic_state_t *state)
 	thread->timer_now = false;
 
 	while ((conn = fr_dlist_head(&thread->conns)) != NULL) talloc_free(conn);
+
+	/*
+	 *	The master may free its tracking entries after we have gone.
+	 */
+	if (thread->tracks) {
+		proto_radius_quic_track_t *qt;
+
+		while ((qt = fr_rb_first(thread->tracks)) != NULL) {
+			(void) fr_rb_remove(NULL, thread->tracks, qt);
+			qt->thread = NULL;
+		}
+		TALLOC_FREE(thread->tracks);
+	}
 
 	if (state->listener) SSL_free(state->listener);
 	if (state->ctx) SSL_CTX_free(state->ctx);
@@ -1666,6 +1779,8 @@ static int mod_open(fr_listen_instance_t *li)
 	state->thread = thread;
 	thread->state = state;
 	talloc_set_destructor(state, _quic_state_free);
+
+	MEM(thread->tracks = fr_rb_inline_talloc_alloc(state, proto_radius_quic_track_t, node, quic_track_cmp, NULL));
 
 	state->ctx = fr_tls_ctx_alloc_quic(inst->tls_conf, false);
 	if (!state->ctx) {
@@ -1891,6 +2006,7 @@ fr_app_io_t proto_radius_quic = {
 	 *	entry to the request.  There are never any exact duplicates, as every request is different.
 	 */
 	.track_duplicates	= true,
+	.track_any_address	= true,
 
 	.open			= mod_open,
 	.close			= mod_close,

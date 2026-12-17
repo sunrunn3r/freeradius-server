@@ -32,7 +32,11 @@
  *	OUTCOME close <error>		the server closed the connection.
  *	OUTCOME timeout 0		the server did none of those.
  *	OUTCOME handshake 0		the handshake failed.
+ *	OUTCOME cancelled 0		we reset the stream, or left the connection, as the scenario says.
  *
+ * Each run uses Tokens from a random base, so that two runs do not send the same requests.  `-b` sets the
+ * base, so that a test can send a copy of a request from an earlier run, as a client which resends a
+ * request on a new connection does.
  * The test script checks the line.  The program exits with 0 when it ran the scenario, and 1 on a usage or
  * setup error.
  *
@@ -41,6 +45,7 @@
 RCSID("$Id$")
 
 #include <freeradius-devel/util/nbo.h>
+#include <freeradius-devel/util/rand.h>
 #include <freeradius-devel/radius/radius.h>
 #include <freeradius-devel/radius/quic.h>
 #include <freeradius-devel/tls/openssl_user_macros.h>
@@ -69,6 +74,9 @@ int main(UNUSED int argc, UNUSED char *argv[])
 #else
 
 #define MAX_STREAMS	(8)
+
+static uint32_t		token_base;		//!< Added to every Token which a scenario uses.
+static char const	*user_name;		//!< User-Name for the scenarios which take one.
 
 typedef struct {
 	SSL		*ssl;
@@ -107,7 +115,7 @@ static size_t packet_header(uint8_t *buf, uint8_t code, uint32_t token, uint16_t
 	memset(buf, 0, RADIUS_HEADER_LENGTH);
 	buf[0] = code;
 	fr_nbo_from_uint16(buf + 2, length);
-	fr_nbo_from_uint32(buf + 4, token);
+	fr_nbo_from_uint32(buf + 4, token_base + token);
 	return RADIUS_HEADER_LENGTH;
 }
 
@@ -343,9 +351,51 @@ static int scenario_run(test_client_t *c, char const *name)
 	 */
 	if (strcmp(name, "good") == 0) {
 		if (stream_open(c, &s[0], false) < 0) return 1;
-		len = packet_access_request(buf, 1, "bob");
+		len = packet_access_request(buf, 1, user_name ? user_name : "bob");
 		stream_write(c, &s[0], buf, len, true);
 		stream_outcome(c, s, 1, 0);
+		return 0;
+	}
+
+	/*
+	 *	A client which gives up on a request before the server answers, as rlm_radius does.  It
+	 *	resets the stream with REQUEST_CANCELLED, which fails once OpenSSL has sent the FIN, and frees
+	 *	the stream, so that OpenSSL tells the server to stop sending.  The default user is "slow", so
+	 *	the server is still working on the request.
+	 */
+	if (strcmp(name, "cancel") == 0) {
+		if (stream_open(c, &s[0], false) < 0) return 1;
+		len = packet_access_request(buf, 1, user_name ? user_name : "slow");
+		stream_write(c, &s[0], buf, len, true);
+
+		(void) SSL_stream_reset(s[0].ssl, &(SSL_STREAM_RESET_ARGS){ .quic_error_code = FR_RADIUS_QUIC_REQUEST_CANCELLED },
+					sizeof(SSL_STREAM_RESET_ARGS));
+		ERR_clear_error();
+		SSL_free(s[0].ssl);
+		s[0].ssl = NULL;
+
+		/*
+		 *	Give OpenSSL time to send the reset.  The server is still working on the request when we
+		 *	finish.
+		 */
+		for (i = 0; i < 20; i++) client_poll(c);
+
+		printf("OUTCOME cancelled 0\n");
+		return 0;
+	}
+
+	/*
+	 *	A client whose connection fails: it sends a request, and then goes away without closing the
+	 *	connection, so the server still thinks the request is wanted.
+	 */
+	if (strcmp(name, "abandon") == 0) {
+		if (stream_open(c, &s[0], false) < 0) return 1;
+		len = packet_access_request(buf, 1, user_name ? user_name : "slow");
+		stream_write(c, &s[0], buf, len, true);
+
+		for (i = 0; i < 20; i++) client_poll(c);
+
+		printf("OUTCOME cancelled 0\n");
 		return 0;
 	}
 
@@ -537,13 +587,15 @@ static NEVER_RETURNS void usage(void)
 	fprintf(stderr, "Usage: quic_client_test -s <scenario> -p <port> -C <ca_file> [options]\n"
 		"  -a <ipv4addr>    Server address (default 127.0.0.1).\n"
 		"  -A <alpn>        ALPN identifier (default radius/1.1-quic).\n"
+		"  -b <token>       Add this to every Token (default random).\n"
 		"  -c <cert_file>   Client certificate.\n"
 		"  -k <key_file>    Client private key.\n"
 		"  -K <password>    Password for the private key.\n"
 		"  -n <name>        Server name (default radius.example.org).\n"
 		"  -t <seconds>     How long to wait for the server (default 10).\n"
+		"  -u <user>        User-Name for good, cancel and abandon.\n"
 		"Scenarios: good drop short_length early_fin trailing_data two_requests bad_attribute\n"
-		"           unidirectional oversize partial max_streams\n");
+		"           unidirectional oversize partial max_streams cancel abandon\n");
 	exit(1);
 }
 
@@ -554,13 +606,19 @@ int main(int argc, char *argv[])
 	char const	*scenario = NULL, *ca = NULL, *cert = NULL, *key = NULL, *key_password = NULL;
 	int		port = 0, ret, opt;
 
-	while ((opt = getopt(argc, argv, "a:A:c:C:k:K:n:p:s:t:")) != -1) switch (opt) {
+	token_base = fr_rand();
+
+	while ((opt = getopt(argc, argv, "a:A:b:c:C:k:K:n:p:s:t:u:")) != -1) switch (opt) {
 	case 'a':
 		addr = optarg;
 		break;
 
 	case 'A':
 		alpn = optarg;
+		break;
+
+	case 'b':
+		token_base = (uint32_t) strtoul(optarg, NULL, 0);
 		break;
 
 	case 'c':
@@ -593,6 +651,10 @@ int main(int argc, char *argv[])
 
 	case 't':
 		c.timeout = atoi(optarg);
+		break;
+
+	case 'u':
+		user_name = optarg;
 		break;
 
 	default:
