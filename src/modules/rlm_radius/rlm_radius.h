@@ -81,6 +81,9 @@ struct rlm_radius_s {
 	bool			quic;			//!< Use RADIUS/QUIC.  Set when the "udp" section has a "quic" section.
 	char const		*quic_server_name;	//!< Name to check in the server certificate, and to send as SNI.
 	fr_time_delta_t		quic_idle_timeout;	//!< QUIC idle timeout which we ask for.
+	fr_time_delta_t		quic_watchdog;		//!< With `status_check`, probe a connection which has
+							///< requests waiting, and has received nothing for this
+							///< long.  Zero disables the probes.
 	char const		*quic_multiplex;	//!< "no", "yes" or "auto".
 	int			quic_stream_mode;	//!< fr_bio_quic_stream_mode_t, from quic_multiplex.
 
