@@ -80,6 +80,10 @@ server radius-quic {
 			#  we accept one, so this is the limit which clients
 			#  see in practice.
 			#
+			#  A stream counts until the client has acknowledged
+			#  all of the responses on it, so a client which does
+			#  not read its responses can't open more streams.
+			#
 #			max_streams = 256
 
 			#
@@ -108,6 +112,28 @@ server radius-quic {
 			#  idle, as the client may send more on it.
 			#
 #			request_timeout = 5.0
+
+			#
+			#  send_timeout:: Close connections with EXCESSIVE_LOAD
+			#  when responses have waited this long to be sent on
+			#  a stream, and the client has acknowledged none of
+			#  them in that time.  A client which reads slowly, but
+			#  reads, is not closed.  1.0 to 120.0.
+			#
+#			send_timeout = 10.0
+
+			#
+			#  max_send_buffer:: Close connections with
+			#  EXCESSIVE_LOAD when the responses which the client
+			#  has not acknowledged come to more than this many
+			#  octets, on all of its streams.  1024 to 67108864.
+			#
+			#  While a client has responses waiting, no more
+			#  requests are read from it.  So the memory which a
+			#  client which does not read can use is limited by
+			#  this, and by `send_timeout`.
+			#
+#			max_send_buffer = 1048576
 
 			#
 			#  accept_any_certificate:: Whether a client which

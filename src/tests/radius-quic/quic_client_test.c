@@ -33,6 +33,7 @@
  *	OUTCOME timeout 0		the server did none of those.
  *	OUTCOME handshake 0		the handshake failed.
  *	OUTCOME cancelled 0		we reset the stream, or left the connection, as the scenario says.
+ *	OUTCOME unsupported 0		this OpenSSL can't do what the options ask, e.g. `-W`.
  *
  * Each run uses Tokens from a random base, so that two runs do not send the same requests.  `-b` sets the
  * base, so that a test can send a copy of a request from an earlier run, as a client which resends a
@@ -89,6 +90,8 @@ typedef struct {
 	SSL		*conn;
 	int		fd;
 	int		timeout;		//!< Seconds to wait for the server.
+	uint64_t	window;			//!< If set, our flow control windows for the connection and
+						///< for each stream, so that a few responses fill them.
 	test_stream_t	s[MAX_STREAMS];		//!< Streams which we opened, freed before the connection.
 } test_client_t;
 
@@ -298,6 +301,23 @@ static int client_connect(test_client_t *c, char const *addr, int port, char con
 
 	c->conn = SSL_new(c->ctx);
 	if (!c->conn) return -1;
+
+	/*
+	 *	Small flow control windows, so that a client which does not read is stuck after a few
+	 *	responses.  Only OpenSSL 4.1 and later can set them.
+	 */
+	if (c->window) {
+#ifdef SSL_VALUE_QUIC_WINDOWCON
+		if ((SSL_set_feature_request_uint(c->conn, SSL_VALUE_QUIC_WINDOWCON, c->window) != 1) ||
+		    (SSL_set_feature_request_uint(c->conn, SSL_VALUE_QUIC_WINDOWBSTR, c->window) != 1)) {
+			fprintf(stderr, "Failed setting the flow control windows\n");
+			return -1;
+		}
+#else
+		printf("OUTCOME unsupported 0\n");
+		return 1;
+#endif
+	}
 
 	peer = BIO_ADDR_new();
 	if (!peer) return -1;
@@ -578,6 +598,36 @@ static int scenario_run(test_client_t *c, char const *name)
 		return 0;
 	}
 
+	/*
+	 *	Requests on every stream, and then never read the responses.  With small flow control windows
+	 *	(`-W`), the server can't send them, and closes the connection with EXCESSIVE_LOAD.  OpenSSL
+	 *	still runs, so the client acknowledges what does arrive, and the connection stays up.
+	 */
+	if (strcmp(name, "no_read") == 0) {
+		SSL_CONN_CLOSE_INFO	info;
+		time_t			end;
+		int			j;
+
+		for (i = 0; i < MAX_STREAMS; i++) {
+			if (stream_open(c, &s[i], false) < 0) return 1;
+			len = 0;
+			for (j = 0; j < 30; j++) len += packet_access_request(buf + len, (i * 100) + j, "bob");
+			stream_write(c, &s[i], buf, len, true);
+		}
+
+		end = time(NULL) + c->timeout;
+		while (time(NULL) < end) {
+			if (SSL_get_conn_close_info(c->conn, &info, sizeof(info)) == 1) {
+				printf("OUTCOME close %" PRIu64 "\n", info.error_code);
+				return 0;
+			}
+			client_poll(c);
+		}
+
+		printf("OUTCOME timeout 0\n");
+		return 0;
+	}
+
 	fprintf(stderr, "Unknown scenario %s\n", name);
 	return 1;
 }
@@ -594,8 +644,9 @@ static NEVER_RETURNS void usage(void)
 		"  -n <name>        Server name (default radius.example.org).\n"
 		"  -t <seconds>     How long to wait for the server (default 10).\n"
 		"  -u <user>        User-Name for good, cancel and abandon.\n"
+		"  -W <bytes>       Our flow control windows, for the connection and each stream.\n"
 		"Scenarios: good drop short_length early_fin trailing_data two_requests bad_attribute\n"
-		"           unidirectional oversize partial max_streams cancel abandon\n");
+		"           unidirectional oversize partial max_streams cancel abandon no_read\n");
 	exit(1);
 }
 
@@ -608,7 +659,7 @@ int main(int argc, char *argv[])
 
 	token_base = fr_rand();
 
-	while ((opt = getopt(argc, argv, "a:A:b:c:C:k:K:n:p:s:t:u:")) != -1) switch (opt) {
+	while ((opt = getopt(argc, argv, "a:A:b:c:C:k:K:n:p:s:t:u:W:")) != -1) switch (opt) {
 	case 'a':
 		addr = optarg;
 		break;
@@ -655,6 +706,10 @@ int main(int argc, char *argv[])
 
 	case 'u':
 		user_name = optarg;
+		break;
+
+	case 'W':
+		c.window = strtoull(optarg, NULL, 0);
 		break;
 
 	default:
