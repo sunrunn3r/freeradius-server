@@ -705,7 +705,7 @@ static void test_init_full(test_t *t, srv_mode_t mode, X509 *server_cert, EVP_PK
 		t->conf->chains[0] = chain;
 	}
 
-	t->ssl_ctx = fr_tls_ctx_alloc_quic(t->conf, true);
+	t->ssl_ctx = fr_tls_ctx_alloc_quic(t->conf, true, false);
 	TEST_ASSERT(t->ssl_ctx != NULL);
 
 	t->fd_cfg = (fr_bio_fd_config_t) {

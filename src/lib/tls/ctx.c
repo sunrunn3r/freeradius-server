@@ -1037,17 +1037,21 @@ DIAG_ON_OPTIONAL(used-but-marked-unused)
  *
  * - Load the trusted CAs.  A server MUST be given `ca_file` or `ca_path`, as it authenticates its clients
  *   with them.  Falling back to the system CAs would accept a client certificate from any public CA.
+ * - A client uses the system CAs only when the caller asks for them.  Otherwise it MUST be given `ca_file`
+ *   or `ca_path`, as any public CA could issue a certificate for the server's name.
  * - Load the certificate chains.  A server MUST have at least one.
  * - Require TLS 1.3, and disable session tickets, session caching, and early data (0-RTT).
  * - Require a peer certificate.  A server fails the handshake if the client has none.
  *
  * @param conf		to read settings from.
  * @param client	If true SSL_CTX will be configured as a client context.
+ * @param system_ca	A client also trusts the system CAs, as well as any `ca_file` or `ca_path`.
+ *			Must be false for a server.
  * @return
  *	- A new SSL_CTX on success.
  *	- NULL on failure.
  */
-SSL_CTX *fr_tls_ctx_alloc_quic(fr_tls_conf_t const *conf, bool client)
+SSL_CTX *fr_tls_ctx_alloc_quic(fr_tls_conf_t const *conf, bool client, bool system_ca)
 {
 	SSL_CTX		*ctx;
 	X509_STORE	*verify_store;
@@ -1091,6 +1095,16 @@ SSL_CTX *fr_tls_ctx_alloc_quic(fr_tls_conf_t const *conf, bool client)
 			ERROR("A QUIC server requires a certificate 'chain'");
 			return NULL;
 		}
+
+		if (system_ca) {
+			ERROR("A QUIC server cannot use the system CAs to verify client certificates");
+			return NULL;
+		}
+
+	} else if (!system_ca && !conf->ca_file && !conf->ca_path) {
+		ERROR("A QUIC client requires 'ca_file' or 'ca_path', which are used to verify the server "
+		      "certificate, unless it is configured to use the system CAs");
+		return NULL;
 	}
 
 	ctx = SSL_CTX_new(client ? OSSL_QUIC_client_method() : OSSL_QUIC_server_method());
@@ -1128,8 +1142,18 @@ SSL_CTX *fr_tls_ctx_alloc_quic(fr_tls_conf_t const *conf, bool client)
 		X509_STORE_set_purpose(verify_store, client ? X509_PURPOSE_SSL_SERVER : X509_PURPOSE_SSL_CLIENT);
 
 		if (conf->ca_file) SSL_CTX_set_client_CA_list(ctx, SSL_load_client_CA_file(conf->ca_file));
-	} else {
-		X509_STORE_set_default_paths(verify_store);
+	}
+
+	/*
+	 *	Only when asked.  Any public CA could then issue a certificate which we accept.
+	 */
+	if (system_ca) {
+		if (X509_STORE_set_default_paths(verify_store) != 1) {
+			fr_tls_log_perror(NULL, "Failed loading the system CAs");
+			goto error;
+		}
+
+		X509_STORE_set_purpose(verify_store, X509_PURPOSE_SSL_SERVER);
 	}
 
 	for (i = 0; i < chains_conf; i++) {

@@ -158,7 +158,7 @@ static void test_server_ctx(void)
 	quic_pki_init();
 	conf = quic_server_conf_alloc(NULL);
 
-	ssl_ctx = fr_tls_ctx_alloc_quic(conf, false);
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, false, false);
 	TEST_ASSERT(ssl_ctx != NULL);
 
 	/*
@@ -193,7 +193,7 @@ static void test_server_requires_ca(void)
 	quic_pki_init();
 	conf = quic_conf_alloc(NULL, pki.server, pki.server_key, false);
 
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
 
 	talloc_free(conf);
 }
@@ -208,7 +208,7 @@ static void test_server_requires_chain(void)
 	quic_pki_init();
 	conf = quic_conf_alloc(NULL, NULL, NULL, true);
 
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
 
 	talloc_free(conf);
 }
@@ -224,8 +224,8 @@ static void test_bad_ca_file(void)
 	conf = quic_server_conf_alloc(NULL);
 	conf->ca_file = "/nonexistent/ca.pem";
 
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true, false) == NULL);
 
 	talloc_free(conf);
 }
@@ -242,11 +242,11 @@ static void test_tls_max_version(void)
 	conf = quic_server_conf_alloc(NULL);
 
 	conf->tls_max_version = (float) 1.2;
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true, false) == NULL);
 
 	conf->tls_max_version = (float) 1.3;
-	ssl_ctx = fr_tls_ctx_alloc_quic(conf, false);
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, false, false);
 	TEST_CHECK(ssl_ctx != NULL);
 	SSL_CTX_free(ssl_ctx);
 
@@ -265,12 +265,12 @@ static void test_psk_rejected(void)
 	conf = quic_server_conf_alloc(NULL);
 	conf->psk.identity = "identity";
 
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true, false) == NULL);
 
 	conf->psk.identity = NULL;
 	conf->load_psk = true;
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
 
 	talloc_free(conf);
 #else
@@ -293,8 +293,8 @@ static void test_virtual_server_rejected(void)
 	cs = cf_section_alloc(conf, NULL, "server", "tls-verify");
 	conf->virtual_server = cs;
 
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true, false) == NULL);
 
 	talloc_free(conf);
 }
@@ -318,7 +318,7 @@ static void test_no_yielding_callbacks(void)
 	for (client = 0; client < 2; client++) {
 		long (*status_cb)(void) = (long (*)(void)) 1;
 
-		ssl_ctx = fr_tls_ctx_alloc_quic(conf, client);
+		ssl_ctx = fr_tls_ctx_alloc_quic(conf, client, false);
 		TEST_ASSERT(ssl_ctx != NULL);
 
 		TEST_CHECK(SSL_CTX_get_verify_callback(ssl_ctx) == NULL);
@@ -349,18 +349,18 @@ static void test_bad_cipher_suites_and_groups(void)
 	conf = quic_server_conf_alloc(NULL);
 
 	conf->cipher_suites = "NOT_A_CIPHER_SUITE";
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
 
 	conf->cipher_suites = "TLS_AES_128_GCM_SHA256";
-	ssl_ctx = fr_tls_ctx_alloc_quic(conf, false);
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, false, false);
 	TEST_CHECK(ssl_ctx != NULL);
 	SSL_CTX_free(ssl_ctx);
 
 	conf->group_list = "not-a-group";
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
 
 	conf->group_list = "X25519:P-256";
-	ssl_ctx = fr_tls_ctx_alloc_quic(conf, false);
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, false, false);
 	TEST_CHECK(ssl_ctx != NULL);
 	SSL_CTX_free(ssl_ctx);
 
@@ -386,7 +386,7 @@ static void test_expired_chain(void)
 	conf = quic_conf_alloc(NULL, cert, key, true);
 	conf->chains[0]->verify_mode = FR_TLS_CHAIN_VERIFY_HARD;
 
-	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false) == NULL);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, false) == NULL);
 
 	talloc_free(conf);
 	X509_free(cert);
@@ -395,7 +395,8 @@ static void test_expired_chain(void)
 
 /** A client needs no certificate of its own, and always verifies the server
  *
- * Without a ca_file or ca_path, the client verifies the server with the system CAs.
+ * It verifies the server with its own CA, or with the system CAs when it asks for them.  See
+ * test_client_requires_ca() for a client with neither.
  */
 static void test_client_ctx(void)
 {
@@ -405,10 +406,10 @@ static void test_client_ctx(void)
 	quic_pki_init();
 
 	/*
-	 *	No CA, so the system CAs, and no client certificate.  The peer is still verified.
+	 *	No CA, but the system CAs, and no client certificate.  The peer is still verified.
 	 */
 	conf = quic_conf_alloc(NULL, NULL, NULL, false);
-	ssl_ctx = fr_tls_ctx_alloc_quic(conf, true);
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, true, true);
 	TEST_ASSERT(ssl_ctx != NULL);
 
 	TEST_CHECK((SSL_CTX_get_options(ssl_ctx) & SSL_OP_NO_TICKET) != 0);
@@ -423,7 +424,7 @@ static void test_client_ctx(void)
 	 *	A CA and a client certificate.
 	 */
 	conf = quic_conf_alloc(NULL, pki.client, pki.client_key, true);
-	ssl_ctx = fr_tls_ctx_alloc_quic(conf, true);
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, true, false);
 	TEST_ASSERT(ssl_ctx != NULL);
 
 	TEST_CHECK(SSL_CTX_get_verify_mode(ssl_ctx) == SSL_VERIFY_PEER);
@@ -431,6 +432,148 @@ static void test_client_ctx(void)
 
 	SSL_CTX_free(ssl_ctx);
 	talloc_free(conf);
+}
+
+/** Whether the store of a context accepts a server certificate
+ *
+ */
+static bool quic_ctx_verify(SSL_CTX *ssl_ctx, X509 *cert)
+{
+	X509_STORE	*store;
+	X509_STORE_CTX	*store_ctx;
+	bool		ok;
+
+	store = SSL_CTX_get_ex_data(ssl_ctx, FR_TLS_EX_CTX_INDEX_VERIFY_STORE);
+	TEST_ASSERT(store != NULL);
+
+	store_ctx = X509_STORE_CTX_new();
+	TEST_ASSERT(store_ctx != NULL);
+	TEST_ASSERT(X509_STORE_CTX_init(store_ctx, store, cert, NULL) == 1);
+
+	ok = (X509_verify_cert(store_ctx) == 1);
+	TEST_MSG("verify error: %s", X509_verify_cert_error_string(X509_STORE_CTX_get_error(store_ctx)));
+
+	X509_STORE_CTX_free(store_ctx);
+	return ok;
+}
+
+/** A client must be given the CAs which it verifies the server with, unless it asks for the system CAs
+ *
+ * Any public CA could issue a certificate for the server's name.
+ */
+static void test_client_requires_ca(void)
+{
+	fr_tls_conf_t	*conf;
+	SSL_CTX		*ssl_ctx;
+
+	quic_pki_init();
+
+	conf = quic_conf_alloc(NULL, pki.client, pki.client_key, false);
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, true, false) == NULL);
+
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, true, true);
+	TEST_CHECK(ssl_ctx != NULL);
+	SSL_CTX_free(ssl_ctx);
+
+	talloc_free(conf);
+}
+
+/** A server never uses the system CAs, even with a CA of its own
+ *
+ * They would accept a client certificate from any public CA.
+ */
+static void test_server_rejects_system_ca(void)
+{
+	fr_tls_conf_t *conf;
+
+	quic_pki_init();
+	conf = quic_server_conf_alloc(NULL);
+
+	TEST_CHECK(fr_tls_ctx_alloc_quic(conf, false, true) == NULL);
+
+	talloc_free(conf);
+}
+
+/** The system CAs are trusted only when asked for, and then as well as the configured CA
+ *
+ * OpenSSL finds the system CAs with SSL_CERT_FILE and SSL_CERT_DIR, so the
+ * test points them at its own CA, which then stands in for a public CA.
+ */
+static void test_client_system_ca(void)
+{
+	fr_tls_conf_t	*conf;
+	SSL_CTX		*ssl_ctx;
+	EVP_PKEY	*other_ca_key, *other_key;
+	X509		*other_ca, *other;
+	char		other_ca_file[128];
+
+	quic_pki_init();
+
+	/*
+	 *	A second CA, which is configured with ca_file, and a server certificate which it issued.
+	 */
+	other_ca_key = tls_test_key_alloc();
+	TEST_ASSERT(other_ca_key != NULL);
+	other_ca = tls_test_cert_alloc(other_ca_key, "other CA", NULL, NULL, true, NULL, NULL, 1);
+	TEST_ASSERT(other_ca != NULL);
+
+	other_key = tls_test_key_alloc();
+	TEST_ASSERT(other_key != NULL);
+	other = tls_test_cert_alloc(other_key, "other server", other_ca, other_ca_key, false,
+				    "DNS:localhost", "serverAuth", 1);
+	TEST_ASSERT(other != NULL);
+
+	snprintf(other_ca_file, sizeof(other_ca_file), "%s/other_ca.pem", pki.dir);
+	TEST_ASSERT(tls_test_cert_write(other_ca_file, other_ca));
+
+	TEST_ASSERT(setenv(X509_get_default_cert_file_env(), pki.ca_file, 1) == 0);
+	TEST_ASSERT(setenv(X509_get_default_cert_dir_env(), "/nonexistent", 1) == 0);
+
+	conf = quic_conf_alloc(NULL, pki.client, pki.client_key, false);
+	conf->ca_file = other_ca_file;
+
+	/*
+	 *	Only the configured CA.
+	 */
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, true, false);
+	TEST_ASSERT(ssl_ctx != NULL);
+	TEST_CHECK(quic_ctx_verify(ssl_ctx, other));
+	TEST_CHECK(!quic_ctx_verify(ssl_ctx, pki.server));
+	SSL_CTX_free(ssl_ctx);
+
+	/*
+	 *	The configured CA, and the system CAs.
+	 */
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, true, true);
+	TEST_ASSERT(ssl_ctx != NULL);
+	TEST_CHECK(quic_ctx_verify(ssl_ctx, other));
+	TEST_CHECK(quic_ctx_verify(ssl_ctx, pki.server));
+	SSL_CTX_free(ssl_ctx);
+
+	/*
+	 *	Only the system CAs.
+	 */
+	conf->ca_file = NULL;
+	ssl_ctx = fr_tls_ctx_alloc_quic(conf, true, true);
+	TEST_ASSERT(ssl_ctx != NULL);
+	TEST_CHECK(!quic_ctx_verify(ssl_ctx, other));
+	TEST_CHECK(quic_ctx_verify(ssl_ctx, pki.server));
+
+	/*
+	 *	The peer of a client is a server, so a client certificate is refused.
+	 */
+	TEST_CHECK(!quic_ctx_verify(ssl_ctx, pki.client));
+	SSL_CTX_free(ssl_ctx);
+
+	(void) unsetenv(X509_get_default_cert_file_env());
+	(void) unsetenv(X509_get_default_cert_dir_env());
+	(void) unlink(other_ca_file);
+
+	talloc_free(conf);
+	X509_free(other);
+	EVP_PKEY_free(other_key);
+	X509_free(other_ca);
+	EVP_PKEY_free(other_ca_key);
 }
 
 /** Each context holds its own reference to the certificate
@@ -447,8 +590,8 @@ static void test_ctx_reuse(void)
 	quic_pki_init();
 	conf = quic_server_conf_alloc(NULL);
 
-	a = fr_tls_ctx_alloc_quic(conf, false);
-	b = fr_tls_ctx_alloc_quic(conf, false);
+	a = fr_tls_ctx_alloc_quic(conf, false, false);
+	b = fr_tls_ctx_alloc_quic(conf, false, false);
 	TEST_CHECK(a != NULL);
 	TEST_CHECK(b != NULL);
 
@@ -475,6 +618,9 @@ TEST_LIST = {
 	{ "bad_cipher_suites_and_groups",	test_bad_cipher_suites_and_groups },
 	{ "expired_chain",			test_expired_chain },
 	{ "client_ctx",				test_client_ctx },
+	{ "client_requires_ca",			test_client_requires_ca },
+	{ "server_rejects_system_ca",		test_server_rejects_system_ca },
+	{ "client_system_ca",			test_client_system_ca },
 	{ "ctx_reuse",				test_ctx_reuse },
 #endif
 	TEST_TERMINATOR

@@ -177,7 +177,7 @@ SSL_CTX		*fr_tls_ctx_alloc(fr_tls_conf_t const *conf, bool client);
 #if !defined(OPENSSL_NO_QUIC) && (OPENSSL_VERSION_NUMBER >= 0x40000000L)
 #  define WITH_TLS_QUIC 1
 #  include <openssl/quic.h>
-SSL_CTX		*fr_tls_ctx_alloc_quic(fr_tls_conf_t const *conf, bool client);
+SSL_CTX		*fr_tls_ctx_alloc_quic(fr_tls_conf_t const *conf, bool client, bool system_ca);
 #endif
 
 /*

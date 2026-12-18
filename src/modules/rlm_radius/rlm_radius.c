@@ -142,6 +142,7 @@ static conf_parser_t const quic_config[] = {
 	{ FR_CONF_OFFSET("idle_timeout", rlm_radius_t, quic_idle_timeout), .dflt = "600" },
 	{ FR_CONF_OFFSET("watchdog", rlm_radius_t, quic_watchdog), .dflt = "5" },
 	{ FR_CONF_OFFSET("multiplex", rlm_radius_t, quic_multiplex), .dflt = "auto" },
+	{ FR_CONF_OFFSET("use_system_ca", rlm_radius_t, quic_use_system_ca), .dflt = "no" },
 
 	CONF_PARSER_TERMINATOR
 };
@@ -837,6 +838,17 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 
 		if (!inst->tls_conf) {
 			cf_log_err(conf, "RADIUS/QUIC requires a 'tls' section in the 'udp' section");
+			return -1;
+		}
+
+		/*
+		 *	The server certificate is checked against the CAs which we are told to trust.  The system
+		 *	CAs would accept a certificate for the server's name from any public CA, so they are only
+		 *	used when asked for.
+		 */
+		if (!inst->quic_use_system_ca && !inst->tls_conf->ca_file && !inst->tls_conf->ca_path) {
+			cf_log_err(conf, "RADIUS/QUIC requires 'tls.ca_file' or 'tls.ca_path' to verify the server "
+				   "certificate, or 'quic.use_system_ca = yes'");
 			return -1;
 		}
 
