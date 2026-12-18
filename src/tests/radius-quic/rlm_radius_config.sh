@@ -46,6 +46,17 @@ check idle_timeout_low 0 'Ignoring "quic.idle_timeout = 5", forcing to "quic.idl
 conf_insert "$TESTDIR/front.conf" "$CONFDIR/multiplex_bad.conf" '^				server_name = ' '				multiplex = sometimes'
 check multiplex_bad 1 "Invalid value 'quic.multiplex = sometimes'.  It must be 'no', 'yes' or 'auto'"
 
+#
+#  No CA to verify the home server with, and the system CAs are not trusted
+#  unless the configuration says so.
+#
+grep -v '^				ca_file = ' "$TESTDIR/front.conf" > "$CONFDIR/no_ca.conf"
+check no_ca 1 "RADIUS/QUIC requires 'tls.ca_file' or 'tls.ca_path' to verify the server certificate, or 'quic.use_system_ca = yes'"
+
+conf_insert "$CONFDIR/no_ca.conf" "$CONFDIR/no_ca_system.conf" '^				server_name = ' '				use_system_ca = yes'
+check no_ca_system 0 ""
+grep -q "requires 'tls.ca_file'" "$LOG" && fail "no_ca_system: radiusd -C still required a 'ca_file'"
+
 conf_insert "$TESTDIR/front.conf" "$CONFDIR/secret.conf" '^			port = ' '			secret = testing123'
 check secret 0 "RADIUS/QUIC does not use a shared secret.  The 'secret' is ignored"
 

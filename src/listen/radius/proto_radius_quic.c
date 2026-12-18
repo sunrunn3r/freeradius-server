@@ -1993,7 +1993,7 @@ static int mod_open(fr_listen_instance_t *li)
 
 	MEM(thread->tracks = fr_rb_inline_talloc_alloc(state, proto_radius_quic_track_t, node, quic_track_cmp, NULL));
 
-	state->ctx = fr_tls_ctx_alloc_quic(inst->tls_conf, false);
+	state->ctx = fr_tls_ctx_alloc_quic(inst->tls_conf, false, false);
 	if (!state->ctx) {
 		cf_log_err(li->listen->cs, "Failed creating QUIC TLS context");
 	error:

@@ -4016,7 +4016,7 @@ static int mod_thread_instantiate(module_thread_inst_ctx_t const *mctx)
 	if (inst->tls_conf) {
 #ifdef WITH_TLS_QUIC
 		if (inst->quic) {
-			thread->ctx.ssl_ctx = fr_tls_ctx_alloc_quic(inst->tls_conf, true);
+			thread->ctx.ssl_ctx = fr_tls_ctx_alloc_quic(inst->tls_conf, true, inst->quic_use_system_ca);
 		} else
 #endif
 		thread->ctx.ssl_ctx = fr_tls_ctx_alloc(inst->tls_conf, true);

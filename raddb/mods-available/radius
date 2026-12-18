@@ -515,6 +515,10 @@ radius {
 		#  certificate, so the `chain` subsection is required.  The `chain`
 		#  subsection must not have a name.  TLS 1.3 is always used.
 		#
+		#  The certificate of the home server is verified with the CAs in
+		#  `ca_file` or `ca_path` of the `tls` subsection.  One of them is
+		#  required, unless `use_system_ca` is set below.
+		#
 		#  The default port is 2084.  QUIC delivers each request reliably,
 		#  so the module never retransmits a request on the same
 		#  connection.  When the home server resets the stream of a
@@ -558,6 +562,15 @@ radius {
 		#  server which discards a request on the shared stream does not
 		#  say so, so the request waits for its timeout.
 		#
+		#  use_system_ca:: Whether the system CAs are trusted to verify
+		#  the certificate of the home server, as well as any `ca_file`
+		#  or `ca_path`.  The default is `no`.
+		#
+		#  WARNING: With `yes`, any public CA can issue a certificate
+		#  which the module accepts for the home server.  Only use it
+		#  with `server_name` set to a name which you control, and
+		#  prefer a private CA in `ca_file`.
+		#
 		#  NOTE: OpenSSL does not send QUIC stateless resets.  When a home
 		#  server restarts, a connection to it is only noticed to be dead
 		#  after the idle timeout, unless `status_check` is used, so that
@@ -568,6 +581,7 @@ radius {
 ##			idle_timeout = 600
 ##			watchdog = 5
 ##			multiplex = auto
+##			use_system_ca = no
 ##		}
 	}
 

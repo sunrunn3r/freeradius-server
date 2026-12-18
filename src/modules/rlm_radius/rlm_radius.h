@@ -86,6 +86,8 @@ struct rlm_radius_s {
 							///< long.  Zero disables the probes.
 	char const		*quic_multiplex;	//!< "no", "yes" or "auto".
 	int			quic_stream_mode;	//!< fr_bio_quic_stream_mode_t, from quic_multiplex.
+	bool			quic_use_system_ca;	//!< Trust the system CAs for the server certificate, as
+							///< well as any 'ca_file' or 'ca_path'.
 
 	uint32_t		max_packet_size;	//!< Maximum packet size.
 	uint16_t		max_send_coalesce;	//!< Maximum number of packets to coalesce into one mmsg call.
