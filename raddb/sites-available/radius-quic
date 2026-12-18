@@ -13,7 +13,7 @@
 #
 #  QUIC support needs FreeRADIUS to be built with OpenSSL 4.0 or later.
 #
-#  Clients are checked twice:
+#  Clients are checked three times:
 #
 #  * The TLS handshake requires a client certificate, which must chain
 #    to `ca_file` or `ca_path`.  The system CAs are never used.
@@ -22,13 +22,13 @@
 #    `client` definition.  The client's `secret` is not used, but
 #    must still be set.
 #
+#  * The certificate must then have one of the client's
+#    `certificate_identity` values.  A client with none is refused,
+#    unless the listener has `accept_any_certificate = yes`.
+#
 #  NOTE: OpenSSL does not let a QUIC server set its idle timeout, so
 #  idle connections are closed after OpenSSL's default of 30 seconds.
 #  Clients should send Status-Server to keep connections open.
-#
-#  NOTE: The certificate is not bound to the client definition.  Any
-#  certificate from the configured CA is accepted from any configured
-#  client address.  Use a dedicated CA for RADIUS/QUIC clients.
 #
 #  NOTE: Certificate revocation (CRL or OCSP) is not checked.
 #
@@ -109,6 +109,26 @@ server radius-quic {
 			#
 #			request_timeout = 5.0
 
+			#
+			#  accept_any_certificate:: Whether a client which
+			#  has no `certificate_identity` is accepted with any
+			#  certificate which the CA issued.
+			#
+			#  With `no`, the default, every client must have at
+			#  least one `certificate_identity`, and the client
+			#  certificate must have one of them.  Otherwise the
+			#  connection is closed with UNKNOWN_CLIENT.
+			#
+			#  With `yes`, a client with no `certificate_identity`
+			#  can use any certificate from the CA.  Any holder of
+			#  such a certificate can then connect from the address
+			#  of any client, so only use it with a CA which
+			#  issues certificates to RADIUS/QUIC clients and
+			#  nothing else.  A client which has a
+			#  `certificate_identity` is still checked.
+			#
+#			accept_any_certificate = no
+
 			tls {
 				#
 				#  The test certificates made by raddb/certs are in
@@ -134,6 +154,34 @@ server radius-quic {
 	client example {
 		ipaddr = 192.0.2.1
 		secret = not-used-with-quic
+
+		#
+		#  certificate_identity:: An identity which the client
+		#  certificate must have.  Give it as many times as needed:
+		#  any one of them is enough.  Each one is a type, a colon,
+		#  and a value:
+		#
+		#  `dns:<name>`:: A DNS name in the subjectAltName, in any
+		#  case.  Wildcards are not allowed, and a wildcard in the
+		#  certificate is not expanded.
+		#
+		#  `ip:<address>`:: An IP address in the subjectAltName.
+		#
+		#  `email:<address>`:: An email address in the
+		#  subjectAltName.  The domain is compared in any case.
+		#
+		#  `cn:<name>`:: The last commonName of the subject, exactly.
+		#
+		#  `sha256:<hex>`:: The SHA-256 fingerprint of the
+		#  certificate, with or without ':' between the octets, as
+		#  `openssl x509 -noout -fingerprint -sha256` prints it.
+		#
+		#  An invalid value is a configuration error.  Only RADIUS/QUIC
+		#  listeners check `certificate_identity`.
+		#
+		certificate_identity = "dns:nas1.example.org"
+#		certificate_identity = "ip:192.0.2.1"
+#		certificate_identity = "sha256:5E:0B:..."
 	}
 
 	recv Access-Request {

@@ -52,9 +52,12 @@
  *   the response, which goes there too.  An earlier copy which is still waiting is discarded, as the
  *   client only resends when it no longer expects a response to it.
  *
- * Clients are authenticated in two ways.  The TLS handshake requires a client certificate which chains to
- * the configured CA.  After the handshake, the source IP address of the connection must match a configured
- * RADIUS client.  Otherwise the connection is closed with UNKNOWN_CLIENT before any request is read.
+ * Clients are authenticated in three steps.  The TLS handshake requires a client certificate which chains
+ * to the configured CA.  After the handshake, the source IP address of the connection must match a
+ * configured RADIUS client.  Then the certificate must have one of the client's `certificate_identity`
+ * values.  A client with no `certificate_identity` is only accepted when the listener has
+ * `accept_any_certificate = yes`.  Otherwise the connection is closed with UNKNOWN_CLIENT before any
+ * request is read.
  *
  * Every SSL object belongs to one talloc'd structure, whose destructor frees it.  Streams are freed before
  * their connection, and connections before the listener.
@@ -75,6 +78,7 @@
 #include <freeradius-devel/io/network.h>
 #include <freeradius-devel/io/schedule.h>
 #include <freeradius-devel/tls/base.h>
+#include <freeradius-devel/tls/cert.h>
 #include <freeradius-devel/tls/log.h>
 #include <freeradius-devel/tls/version.h>
 #include <freeradius-devel/radius/quic.h>
@@ -125,6 +129,10 @@ typedef struct {
 
 	fr_tls_conf_t			*tls_conf;		//!< TLS configuration.
 
+	bool				accept_any_certificate;	//!< Accept a client which has no
+									///< certificate_identity, with any certificate
+									///< which the CA issued.
+
 	fr_client_list_t		*clients;		//!< local clients
 
 	bool				read_hexdump;		//!< Do we debug hexdump read packets.
@@ -153,6 +161,8 @@ static const conf_parser_t quic_listen_config[] = {
 
 	{ FR_CONF_OFFSET("handshake_timeout", proto_radius_quic_t, handshake_timeout), .dflt = "10.0" } ,
 	{ FR_CONF_OFFSET("request_timeout", proto_radius_quic_t, request_timeout), .dflt = "5.0" } ,
+
+	{ FR_CONF_OFFSET("accept_any_certificate", proto_radius_quic_t, accept_any_certificate), .dflt = "no" },
 
 	{ FR_CONF_SUBSECTION_ALLOC("tls", CONF_FLAG_REQUIRED, proto_radius_quic_t, tls_conf, fr_tls_server_config),
 	  .subcs_type = "fr_tls_conf_t" },
@@ -720,6 +730,59 @@ static int _quic_new_pending_conn(UNUSED SSL_CTX *ctx, UNUSED SSL *ssl, void *ar
 	return 1;
 }
 
+/** Check that the client certificate belongs to the client which the address matched
+ *
+ * The CA alone is not enough when it issues certificates to many clients, as any one of them could then
+ * connect from the address of another.  So the certificate must have one of the client's
+ * `certificate_identity` values.  A client with none is accepted only when the listener says so with
+ * `accept_any_certificate`.
+ *
+ * @return
+ *	- 0 the certificate is accepted.
+ *	- -1 the connection has been closed.
+ */
+static int quic_conn_identity_check(proto_radius_quic_conn_t *conn, fr_client_t const *client)
+{
+	proto_radius_quic_t const	*inst = conn->thread->inst;
+	char const			*matched = NULL;
+
+	if (!client->certificate_identity) {
+		if (inst->accept_any_certificate) {
+			DEBUG2("proto_radius_quic - Client %s has no 'certificate_identity', and "
+			       "'accept_any_certificate = yes', so any certificate from the CA is accepted",
+			       client->shortname);
+			return 0;
+		}
+
+		RATE_LIMIT_GLOBAL(INFO, "proto_radius_quic - Closing connection %s - client %s has no "
+				  "'certificate_identity', and 'accept_any_certificate = no'",
+				  conn->name, client->shortname);
+		quic_conn_close(conn, FR_RADIUS_QUIC_UNKNOWN_CLIENT, "Client certificate is not allowed");
+		return -1;
+	}
+
+	switch (fr_tls_cert_identity_match_any(&matched, SSL_get0_peer_certificate(conn->ssl),
+					       client->certificate_identity)) {
+	case 1:
+		DEBUG2("proto_radius_quic - Client certificate has identity \"%s\" of client %s",
+		       matched, client->shortname);
+		return 0;
+
+	case 0:
+		RATE_LIMIT_GLOBAL(INFO, "proto_radius_quic - Closing connection %s - the certificate has no "
+				  "'certificate_identity' of client %s", conn->name, client->shortname);
+		break;
+
+	default:
+		RATE_LIMIT_GLOBAL(PERROR, "proto_radius_quic - Closing connection %s - failed checking the "
+				  "certificate of client %s", conn->name, client->shortname);
+		break;
+	}
+
+	quic_conn_close(conn, FR_RADIUS_QUIC_UNKNOWN_CLIENT, "Client certificate is not allowed");
+	return -1;
+}
+
 /** Check a connection whose handshake has finished, and decide whether we accept requests from it
  *
  * @return
@@ -782,6 +845,8 @@ static int quic_conn_authorize(proto_radius_quic_conn_t *conn)
 		quic_conn_close(conn, FR_RADIUS_QUIC_UNKNOWN_CLIENT, "Unknown client");
 		return -1;
 	}
+
+	if (quic_conn_identity_check(conn, client) < 0) return -1;
 
 	DEBUG("proto_radius_quic - Accepted connection %s", conn->name);
 	conn->state = QUIC_CONN_OPEN;

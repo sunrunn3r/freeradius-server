@@ -4,5 +4,6 @@
 ifneq ($(OPENSSL_LIBS),)
 SUBMAKEFILES := \
 	tls_bio_tests.mk \
+	tls_cert_identity_tests.mk \
 	tls_quic_ctx_tests.mk
 endif

@@ -116,6 +116,10 @@ struct fr_client_s {
 
 #ifdef WITH_TLS
 	bool			tls_required;		//!< whether TLS encryption is required.
+
+	char const		**certificate_identity;	//!< The client's certificate must have one of these
+							///< identities, see fr_tls_cert_identity_check().
+							///< Only RADIUS/QUIC checks them.
 #endif
 
 #ifdef NAS_VIOLATES_RFC

@@ -37,6 +37,12 @@ extern "C" {
 
 int fr_tls_cert_is_valid(fr_unix_time_t *not_before_p, fr_unix_time_t *not_after_p, X509 *cert);
 
+int fr_tls_cert_identity_check(char const *identity);
+
+int fr_tls_cert_identity_match(X509 *cert, char const *identity);
+
+int fr_tls_cert_identity_match_any(char const **matched, X509 *cert, char const * const *identities);
+
 #ifdef __cplusplus
 }
 #endif
