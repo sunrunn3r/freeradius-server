@@ -103,11 +103,15 @@ expect() {
 #
 #    MAX_STREAMS  max_streams of the listener
 #    MAX_REQUESTS max_requests of the listener
+#    SEND_TIMEOUT send_timeout of the listener
+#    MAX_SEND_BUFFER max_send_buffer of the listener
 #    SERVER_CA    CA which must sign the client certificates
 #    CLIENT_ADDR  address of the only RADIUS client
 #
 MAX_STREAMS=256
 MAX_REQUESTS=256
+SEND_TIMEOUT=10.0
+MAX_SEND_BUFFER=1048576
 SERVER_CA="$CA_FILE"
 CLIENT_ADDR=127.0.0.1
 
@@ -129,6 +133,7 @@ radiusd_start() {
 
 	OUTPUT="$2" PORT="$PORT" FRONT_PORT="$FRONT_PORT" \
 		MAX_STREAMS="$MAX_STREAMS" MAX_REQUESTS="$MAX_REQUESTS" \
+		SEND_TIMEOUT="$SEND_TIMEOUT" MAX_SEND_BUFFER="$MAX_SEND_BUFFER" \
 		SERVER_CA="$SERVER_CA" CLIENT_ADDR="$CLIENT_ADDR" \
 		$RADIUSD -d "${CONF_DIR:-$TESTDIR}" -D "$DICT_PATH" -n "$1" -fm -xx -e 60 -l stdout \
 		> "$3" 2>&1 &
@@ -186,6 +191,24 @@ server_start() {
 	SERVER_LOG="$OUTPUT/$NAME.radiusd.log"
 	radiusd_start radiusd "$OUTPUT/$NAME" "$SERVER_LOG"
 	SERVER_PID=$RADIUSD_PID
+}
+
+#
+#  Wait until the server log has not grown for a second, or for at most ten
+#  seconds.  A client which is closed with requests in progress leaves the
+#  workers answering them.  Stopping radiusd while they do sometimes leaves
+#  it waiting for them forever, which is not what these tests check.
+#
+server_idle() {
+	tries=0
+	size=-1
+	while [ "$tries" -lt 10 ]; do
+		now=$(wc -c < "$SERVER_LOG")
+		[ "$now" -eq "$size" ] && return
+		size=$now
+		tries=$((tries + 1))
+		sleep 1
+	done
 }
 
 server_stop() {

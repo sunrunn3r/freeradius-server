@@ -63,8 +63,13 @@
  * their connection, and connections before the listener.
  *
  * Memory use is bounded.  Each connection has at most max_streams streams and max_requests requests in
- * progress.  Each stream buffers at most one partial request of max_packet_size.  Each connection buffers at
- * most QUIC_MAX_PENDING of responses which OpenSSL has not yet taken.
+ * progress.  Each stream buffers at most one partial request of max_packet_size.
+ *
+ * A client which does not read its responses stops acknowledging them, and they stay in OpenSSL's buffers,
+ * and then in ours.  So a stream is kept after its FIN, until the client has acknowledged everything on it,
+ * and it still counts towards max_streams.  A connection is closed with EXCESSIVE_LOAD when the responses
+ * which the client has not acknowledged come to more than max_send_buffer, or when a stream has had
+ * responses waiting for send_timeout, without the client acknowledging any of them.
  *
  * @copyright 2026 Alister Winfield (alister@ticklers.org)
  */
@@ -121,6 +126,11 @@ typedef struct {
 								///< complete the handshake.
 	fr_time_delta_t			request_timeout;	//!< Reset streams which take longer to deliver
 								///< a complete packet.
+	fr_time_delta_t			send_timeout;		//!< Close connections which acknowledge none of
+								///< the responses on a stream for this long.
+
+	uint32_t			max_send_buffer;	//!< Close connections which have more than this
+								///< of responses which they have not acknowledged.
 
 	uint16_t			port;			//!< Port to listen on.
 
@@ -161,6 +171,8 @@ static const conf_parser_t quic_listen_config[] = {
 
 	{ FR_CONF_OFFSET("handshake_timeout", proto_radius_quic_t, handshake_timeout), .dflt = "10.0" } ,
 	{ FR_CONF_OFFSET("request_timeout", proto_radius_quic_t, request_timeout), .dflt = "5.0" } ,
+	{ FR_CONF_OFFSET("send_timeout", proto_radius_quic_t, send_timeout), .dflt = "10.0" } ,
+	{ FR_CONF_OFFSET("max_send_buffer", proto_radius_quic_t, max_send_buffer), .dflt = "1048576" } ,
 
 	{ FR_CONF_OFFSET("accept_any_certificate", proto_radius_quic_t, accept_any_certificate), .dflt = "no" },
 
@@ -247,8 +259,15 @@ struct proto_radius_quic_stream_s {
 	uint8_t				*out;			//!< Responses which OpenSSL has not yet taken.
 	size_t				out_len;
 
+	uint64_t			written;		//!< Response octets which OpenSSL has taken.
+	uint64_t			acked;			//!< How many of those the client has acknowledged.
+	fr_time_t			progress;		//!< When the client last acknowledged a response
+								///< on this stream, or had nothing to acknowledge.
+
 	bool				reading;		//!< In conn->reading.
 	bool				writing;		//!< In conn->writing.
+	bool				draining;		//!< We sent the FIN.  The stream is kept until the
+								///< client has acknowledged everything on it.
 
 	fr_dlist_t			conn_entry;		//!< In conn->streams.
 	fr_dlist_t			read_entry;		//!< In conn->reading.
@@ -369,12 +388,6 @@ typedef struct proto_radius_quic_state_s {
  */
 #define QUIC_CLOSING_TIMEOUT	fr_time_delta_from_sec(5)
 
-/** The most response data which we buffer for a connection, when OpenSSL will not take more
- *
- * OpenSSL only refuses data when the client does not read its streams.  While we buffer any, we also stop
- * reading requests from the connection, so a client which does not read cannot make us buffer much.
- */
-#define QUIC_MAX_PENDING	(1 << 20)
 
 static void quic_timer_reset(proto_radius_quic_thread_t *thread);
 static void quic_timer_now(proto_radius_quic_thread_t *thread);
@@ -481,6 +494,38 @@ static void quic_stream_reset(proto_radius_quic_stream_t *stream, fr_radius_quic
 	talloc_free(stream);
 }
 
+/** Note that OpenSSL has taken response data for a stream
+ *
+ * The send timeout runs from when the client last made progress: it acknowledged something, gave us the
+ * flow control credit to send more, or had nothing to acknowledge.  So if OpenSSL takes data which it
+ * refused before, or everything which we wrote before has been acknowledged, the timeout starts now.
+ */
+static inline CC_HINT(always_inline) void quic_stream_written(proto_radius_quic_stream_t *stream, size_t sent)
+{
+	if (!sent) return;
+
+	if ((stream->out_len > 0) || (stream->written == stream->acked)) stream->progress = fr_time();
+	stream->written += sent;
+	stream->conn->thread->pending_send = true;
+}
+
+/** Keep a stream whose FIN we have sent, until the client has acknowledged its responses
+ *
+ * quic_conn_send_check() frees it then.  Until then, it counts towards max_streams, and towards the
+ * responses which the client has not acknowledged.
+ */
+static void quic_stream_drain(proto_radius_quic_stream_t *stream)
+{
+	fr_assert(fr_dlist_num_elements(&stream->requests) == 0);
+	fr_assert(stream->out_len == 0);
+
+	quic_stream_reading_remove(stream);
+	quic_stream_writing_remove(stream);
+
+	stream->draining = true;
+	stream->conn->thread->pending_send = true;	/* the FIN */
+}
+
 /** Finish a stream once the client has sent its FIN, and every request on it is answered or discarded
  *
  * When the stream carried one request, and we discarded it, we reset the stream so that the client knows at
@@ -489,10 +534,11 @@ static void quic_stream_reset(proto_radius_quic_stream_t *stream, fr_radius_quic
  *
  * @return
  *	- 0 the stream is not finished.
- *	- -1 the stream has been freed.
+ *	- -1 the stream has been freed, or is draining.  Either way, the caller must not use it.
  */
 static int quic_stream_finish(proto_radius_quic_stream_t *stream)
 {
+	if (stream->draining) return -1;
 	if (stream->state != QUIC_STREAM_READ_DONE) return 0;
 	if ((fr_dlist_num_elements(&stream->requests) > 0) || (stream->out_len > 0)) return 0;
 
@@ -506,7 +552,7 @@ static int quic_stream_finish(proto_radius_quic_stream_t *stream)
 	 */
 	if (SSL_stream_conclude(stream->ssl, 0) != 1) fr_tls_log_clear();
 
-	talloc_free(stream);
+	quic_stream_drain(stream);
 	return -1;
 }
 
@@ -553,7 +599,7 @@ static int quic_stream_flush(proto_radius_quic_stream_t *stream)
 	}
 
 	fr_assert(sent <= stream->out_len);
-	if (sent > 0) stream->conn->thread->pending_send = true;
+	quic_stream_written(stream, sent);
 
 	fr_assert(stream->conn->out_len >= sent);
 	stream->conn->out_len -= sent;
@@ -991,6 +1037,7 @@ static int quic_streams_accept(proto_radius_quic_conn_t *conn)
 			.created = fr_time(),
 			.discard_code = FR_RADIUS_QUIC_REQUEST_DISCARDED,
 		};
+		stream->progress = stream->created;
 		fr_dlist_init(&stream->requests, proto_radius_quic_request_t, stream_entry);
 		fr_dlist_insert_tail(&conn->streams, stream);
 		conn->num_streams++;
@@ -1196,6 +1243,97 @@ static int quic_stream_read(proto_radius_quic_stream_t *stream, fr_time_t now)
 	}
 }
 
+/** Check how many responses the client has not acknowledged, and for how long
+ *
+ * A client which does not read its responses does not give us flow control credit.  OpenSSL then cannot
+ * send them, and keeps them, and so do we once OpenSSL will take no more.  QUIC acknowledges data when it
+ * arrives, so data which the client has not acknowledged is data which we could not send, or which is
+ * still on its way.  This counts it on every stream, including the ones whose FIN we have sent, and:
+ *
+ * - frees a finished stream once the client has acknowledged everything on it, or reset it.
+ * - closes the connection when a stream has had responses waiting for send_timeout, and the client has
+ *   acknowledged none of them in that time.
+ * - closes the connection when the responses waiting come to more than max_send_buffer.
+ *
+ * @return
+ *	- 0 on success.
+ *	- -1 the connection has been closed.
+ */
+static int quic_conn_send_check(proto_radius_quic_conn_t *conn, fr_time_t now)
+{
+	proto_radius_quic_t const	*inst = conn->thread->inst;
+	proto_radius_quic_stream_t	*stream, *next;
+	uint64_t			waiting = conn->out_len;
+
+	for (stream = fr_dlist_head(&conn->streams); stream != NULL; stream = next) {
+		uint64_t used = 0;
+
+		next = fr_dlist_next(&conn->streams, stream);
+
+		/*
+		 *	The client reset or stopped the stream, so nothing more on it will be sent.
+		 */
+		switch (SSL_get_stream_write_state(stream->ssl)) {
+		case SSL_STREAM_STATE_OK:
+		case SSL_STREAM_STATE_FINISHED:
+			if (SSL_get_stream_write_buf_used(stream->ssl, &used) != 1) {
+				fr_tls_log_clear();
+				used = 0;
+			}
+			break;
+
+		default:
+			fr_tls_log_clear();
+			used = 0;
+			break;
+		}
+
+		/*
+		 *	OpenSSL keeps what it has taken until the client acknowledges it.
+		 */
+		if ((used <= stream->written) && ((stream->written - used) > stream->acked)) {
+			stream->acked = stream->written - used;
+			stream->progress = now;
+		}
+
+		/*
+		 *	Nothing is waiting to be sent, or acknowledged.  The client may have acknowledged
+		 *	everything which OpenSSL took, and still not let us send the rest, so what we hold
+		 *	counts, too.
+		 */
+		if ((used == 0) && (stream->out_len == 0)) {
+			if (stream->draining) {
+				talloc_free(stream);
+				continue;
+			}
+
+			stream->progress = now;
+			continue;
+		}
+
+		waiting += used;	/* conn->out_len has the rest */
+
+		if (fr_time_gt(now, fr_time_add(stream->progress, inst->send_timeout))) {
+			RATE_LIMIT_GLOBAL(WARN, "proto_radius_quic - Closing connection %s - client is not reading "
+					  "responses (send_timeout = %pVs)", conn->name,
+					  fr_box_time_delta(inst->send_timeout));
+			conn->thread->stats.total_packets_dropped++;
+			quic_conn_close(conn, FR_RADIUS_QUIC_EXCESSIVE_LOAD, "Client is not reading responses");
+			return -1;
+		}
+	}
+
+	if (waiting > inst->max_send_buffer) {
+		RATE_LIMIT_GLOBAL(WARN, "proto_radius_quic - Closing connection %s - client is not reading "
+				  "responses (max_send_buffer = %u)", conn->name, inst->max_send_buffer);
+		conn->thread->stats.total_packets_dropped++;
+		quic_conn_close(conn, FR_RADIUS_QUIC_EXCESSIVE_LOAD, "Client is not reading responses");
+		return -1;
+	}
+
+	return 0;
+}
+
 /** Run OpenSSL, and process connections and streams
  *
  * - Let OpenSSL read and write packets, and run its timers.
@@ -1261,6 +1399,12 @@ static void quic_process(proto_radius_quic_thread_t *thread)
 
 			(void) quic_stream_flush(stream);
 		}
+
+		/*
+		 *	Free the streams which the client has finished with, and close the connection if the
+		 *	client is not reading its responses.
+		 */
+		if (quic_conn_send_check(conn, now) < 0) continue;
 
 		if (quic_streams_accept(conn) < 0) continue;
 
@@ -1540,12 +1684,14 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 			sent = 0;
 		}
 		fr_assert(sent <= data_len);
+		quic_stream_written(stream, sent);
 
 		/*
-		 *	The stream is finished.  Freeing it leaves OpenSSL to send the data and the FIN.
+		 *	The stream is finished.  OpenSSL sends the data and the FIN, and we keep the stream
+		 *	until the client has acknowledged them.
 		 */
 		if (last && (sent == data_len)) {
-			talloc_free(stream);
+			quic_stream_drain(stream);
 			quic_timer_now(thread);
 			return buffer_len;
 		}
@@ -1554,9 +1700,10 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 	if (sent < data_len) {
 		size_t left = data_len - sent;
 
-		if ((stream->conn->out_len + left) > QUIC_MAX_PENDING) {
+		if ((stream->conn->out_len + left) > thread->inst->max_send_buffer) {
 			RATE_LIMIT_GLOBAL(WARN, "proto_radius_quic - Closing connection %s - client is not reading "
-					  "responses", stream->conn->name);
+					  "responses (max_send_buffer = %u)", stream->conn->name,
+					  thread->inst->max_send_buffer);
 			quic_conn_close(stream->conn, FR_RADIUS_QUIC_EXCESSIVE_LOAD, "Client is not reading responses");
 			return buffer_len;
 		}
@@ -1573,8 +1720,7 @@ static ssize_t mod_write(fr_listen_instance_t *li, void *packet_ctx, UNUSED fr_t
 	}
 
 	/*
-	 *	Send the FIN if this was the last response.  Freeing the stream leaves OpenSSL to send the
-	 *	data and the FIN.
+	 *	Send the FIN if this was the last response.
 	 */
 	(void) quic_stream_finish(stream);
 
@@ -2009,6 +2155,12 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 
 	FR_TIME_DELTA_BOUND_CHECK("request_timeout", inst->request_timeout, >=, fr_time_delta_from_sec(1));
 	FR_TIME_DELTA_BOUND_CHECK("request_timeout", inst->request_timeout, <=, fr_time_delta_from_sec(60));
+
+	FR_TIME_DELTA_BOUND_CHECK("send_timeout", inst->send_timeout, >=, fr_time_delta_from_sec(1));
+	FR_TIME_DELTA_BOUND_CHECK("send_timeout", inst->send_timeout, <=, fr_time_delta_from_sec(120));
+
+	FR_INTEGER_BOUND_CHECK("max_send_buffer", inst->max_send_buffer, >=, 1024);
+	FR_INTEGER_BOUND_CHECK("max_send_buffer", inst->max_send_buffer, <=, (64 << 20));
 
 	if (!inst->port) {
 		struct servent *s;

@@ -109,7 +109,8 @@ accepted "the CN of the certificate"
 #  A typo is a configuration error, and radiusd does not start.
 #
 identity_conf "		certificate_identity = \"user@example.org\"" ""
-OUTPUT="$OUTPUT/$NAME.check" PORT="$PORT" MAX_STREAMS=256 MAX_REQUESTS=256 SERVER_CA="$SERVER_CA" \
+OUTPUT="$OUTPUT/$NAME.check" PORT="$PORT" MAX_STREAMS=256 MAX_REQUESTS=256 SEND_TIMEOUT=10.0 MAX_SEND_BUFFER=1048576 \
+	SERVER_CA="$SERVER_CA" \
 	CLIENT_ADDR="$CLIENT_ADDR" $RADIUSD -C -d "$CONF_DIR" -D "$DICT_PATH" -n radiusd -l stdout > "$LOG" 2>&1 && \
 	fail "radiusd accepted a certificate_identity with no type"
 grep -qF "must start with dns:, ip:, email:, cn: or sha256:" "$LOG" || fail "radiusd did not say why the certificate_identity is invalid"
