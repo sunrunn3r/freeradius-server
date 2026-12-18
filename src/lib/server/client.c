@@ -39,6 +39,10 @@ RCSID("$Id$")
 #include <freeradius-devel/util/misc.h>
 #include <freeradius-devel/util/trie.h>
 
+#ifdef WITH_TLS
+#include <freeradius-devel/tls/cert.h>
+#endif
+
 #include <fcntl.h>
 #include <sys/stat.h>
 
@@ -457,6 +461,9 @@ static const conf_parser_t client_config[] = {
 #endif
 
 	{ FR_CONF_POINTER("proto", FR_TYPE_STRING, 0, &hs_proto) },
+#ifdef WITH_TLS
+	{ FR_CONF_OFFSET_FLAGS("certificate_identity", CONF_FLAG_MULTI, fr_client_t, certificate_identity) },
+#endif
 	{ FR_CONF_POINTER("limit", 0, CONF_FLAG_SUBSECTION, NULL), .subcs = (void const *) limit_config },
 
 	CONF_PARSER_TERMINATOR
@@ -924,6 +931,21 @@ fr_client_t *client_afrom_cs(TALLOC_CTX *ctx, CONF_SECTION *cs, CONF_SECTION *se
 	}
 
 #ifdef WITH_TLS
+	/*
+	 *	Check the identities now, so that a typo is a configuration error, and not a client which can
+	 *	never connect.
+	 */
+	if (c->certificate_identity) {
+		size_t i;
+
+		for (i = 0; i < talloc_array_length(c->certificate_identity); i++) {
+			if (fr_tls_cert_identity_check(c->certificate_identity[i]) < 0) {
+				cf_log_perr(cs, "Invalid 'certificate_identity'");
+				goto error;
+			}
+		}
+	}
+
 	/*
 	 *	If the client is TLS only, the secret can be
 	 *	omitted.  When omitted, it's hard-coded to
